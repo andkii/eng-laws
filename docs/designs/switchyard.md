@@ -80,11 +80,12 @@ Modules (`switchyard/`), each with one job:
 | `drivers/claude.py`, `drivers/codex.py` | build argv, parse output lines, usage probe, list hand-started sessions | 200 each |
 | `tracker.py` | run the tracker command, validate JSON; `local` file tracker for tests | 120 |
 | `githost.py` | `gh` calls | 100 |
+| `collector.py` | refresh the read-only sources (hand-started sessions, tasks, PRs, usage), each in its own thread on its own interval, and hold the page state | 150 |
 | `worktrees.py` | `git worktree add/remove`, per-project setup commands | 120 |
 | `runner.py` | execute one stage: spawn, stream, caps, map exit to status | 200 |
 | `pipeline.py` | run a run: stage order, outcome rules, records to tracker | 200 |
 | `scheduler.py` | dispatch loop, gates, concurrency | 150 |
-| `web.py` + `static/` | API, SSE, token, Host/Origin checks; one HTML page, one JS file | 250 + 400 JS |
+| `web.py` + `static/` | API, SSE, token, Host/Origin checks; one HTML page, one JS file, one CSS file (the page's `Content-Security-Policy: default-src 'self'` rules out inline styles) | 250 + 400 JS |
 | `selftest.py` | section 10 | 150 |
 
 The sizes are budgets: a module that outgrows its budget by half is a signal to look for over-building before adding more.
@@ -102,6 +103,8 @@ state_dir = "~/.local/state/switchyard"   # sqlite file and stage logs
 [usage]
 ceiling_pct = { five_hour = 80, seven_day = 85 }   # no new stage at or above
 max_age_s = 900                   # older readings count as unknown
+# claude_snapshot = "/path/to/usage-snapshot.json"   # optional, see D11: a file the owner's status line writes,
+#   {"updated_at": <unix ms>, "rate_limits": <the rate_limits object Claude Code passes the status line>}
 
 [limits]
 max_parallel = 2                  # stages running at once, all projects
@@ -147,24 +150,21 @@ extra_allow = { write = [], read = [] }   # project tools added to the agent's r
 [pipelines.deliver]
 output = "pr"                     # must contain a write stage; Switchyard pushes and opens the PR
 run_caps = { turns = 215, seconds = 9900 }
-[[pipelines.deliver.stages]]
-name = "author";         role = "write"; agent = "author"; prompt = "prompts/author.md";      caps = { turns = 50, seconds = 2700 }; asks = true
-[[pipelines.deliver.stages]]
-name = "defect_review";  role = "read";  agent = "claude"; prompt = "prompts/review.md";      caps = { turns = 25, seconds = 900 }
-[[pipelines.deliver.stages]]
-name = "criteria_check"; role = "read";  agent = "claude"; prompt = "prompts/criteria.md";    caps = { turns = 25, seconds = 900 }
-[[pipelines.deliver.stages]]
-name = "fix";            role = "write"; agent = "author"; prompt = "prompts/fix.md";         caps = { turns = 40, seconds = 1800 }; when = "on_findings"; asks = true
-[[pipelines.deliver.stages]]
-name = "final_check";    role = "read";  agent = "claude"; prompt = "prompts/criteria.md";    caps = { turns = 25, seconds = 900 }; when = "after_fix"
+stages = [
+  { name = "author",         role = "write", agent = "author", prompt = "prompts/author.md",   caps = { turns = 50, seconds = 2700 }, asks = true },
+  { name = "defect_review",  role = "read",  agent = "claude", prompt = "prompts/review.md",   caps = { turns = 25, seconds = 900 } },
+  { name = "criteria_check", role = "read",  agent = "claude", prompt = "prompts/criteria.md", caps = { turns = 25, seconds = 900 } },
+  { name = "fix",            role = "write", agent = "author", prompt = "prompts/fix.md",      caps = { turns = 40, seconds = 1800 }, when = "on_findings", asks = true },
+  { name = "final_check",    role = "read",  agent = "claude", prompt = "prompts/criteria.md", caps = { turns = 25, seconds = 900 }, when = "after_fix" },
+]
 
 [pipelines.investigate]
 output = "report"                 # read stages only; the report is posted to the ticket, no PR
 run_caps = { turns = 125, seconds = 6300 }
-[[pipelines.investigate.stages]]
-name = "investigate";    role = "read";  agent = "author"; prompt = "prompts/investigate.md"; caps = { turns = 50, seconds = 2700 }; asks = true
-[[pipelines.investigate.stages]]
-name = "criteria_check"; role = "read";  agent = "claude"; prompt = "prompts/answers.md";     caps = { turns = 25, seconds = 900 }
+stages = [
+  { name = "investigate",    role = "read",  agent = "author", prompt = "prompts/investigate.md", caps = { turns = 50, seconds = 2700 }, asks = true },
+  { name = "criteria_check", role = "read",  agent = "claude", prompt = "prompts/answers.md",     caps = { turns = 25, seconds = 900 } },
+]
 ```
 
 Each review stage is a new process with no `--resume`, so it shares no history with the author (D10).
@@ -261,14 +261,17 @@ class Observation:                 # what a driver extracts from one output line
     error_kind: Literal["rate_limited", "auth", "max_turns", "other"] | None = None
 
 @dataclass(frozen=True)
-class HandSession:                 # a session the owner started (Claude agent view)
+class HandSession:                 # a session the owner started: one entry of `claude agents --json --all` (R§1.3, R§7.3)
     agent: AgentName
-    id: str
-    session_id: str | None
+    session_id: str
+    id: str | None                 # background sessions only; interactive sessions have none
+    kind: str                      # background | interactive
     cwd: str
     name: str | None
-    state: str                     # working | blocked | done | failed | stopped
-    waiting_for: str | None
+    state: str | None              # background sessions: working | blocked | done | failed | stopped
+    status: str | None             # while the process lives: busy | waiting | idle
+    waiting_for: str | None        # while the process lives
+    started_at: int                # unix milliseconds
 
 class Driver(Protocol):
     name: AgentName
@@ -379,7 +382,7 @@ A run waiting on a `needs_input` stage keeps the task `in_progress` and posts th
 
 ### 7.6 Hand-started sessions
 
-Every 10 seconds the server runs `claude agents --json --all` and groups entries by `cwd` under the matching project (or "other"). The page shows name, state, `waitingFor`, age, and the `claude attach <id>` command.
+Every 10 seconds the server runs `claude agents --json --all` and groups entries by `cwd` under the matching project (the longest `repo` that contains it, so worktrees count; otherwise "other"). The page shows name, kind, state, status and `waitingFor` when present, age, and the `claude attach <id>` command for background sessions; interactive sessions have no id (R§7.3).
 
 ## 8. Web UI
 
@@ -401,8 +404,8 @@ Secondary views: project task list from the tracker (`ready`, `in_progress`, `in
 ### 9.2 Security
 
 - Bind `127.0.0.1` only. Remote use: `ssh -L 8790:127.0.0.1:8790 <host>`, then open `http://127.0.0.1:8790/#<token>`.
-- Token: 32 bytes from `secrets`, generated at start, printed once on the console with the URL, held in memory only; the page keeps it in `sessionStorage` and sends it as a header on every request, the event stream included; compared with `hmac.compare_digest`.
-- Reject a request whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding) and any POST whose `Origin` is present and not the same.
+- Token: 32 bytes from `secrets`, generated at start, printed once on the console with the URL, held in the server's memory only (never written to the store or a log file); the page keeps it in `sessionStorage`, removes it from the address bar, and sends it as the `X-Switchyard-Token` header on every request, the event stream included; compared with `hmac.compare_digest`.
+- Reject a request whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding) and any POST whose `Origin` is present and not the same. P1 has no POST endpoint; the Origin check arrives with the first one (P2).
 - Static files from a fixed in-memory map, never from a filesystem path in the request. No request data in response headers.
 - No secrets in the store or logs: the tracker adapter holds its own token; Switchyard never sees a Claude or Codex credential (C1, C2).
 
