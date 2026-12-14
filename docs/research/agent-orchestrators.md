@@ -151,8 +151,36 @@ Most of that size handles many agents, terminals, mobile clients, multi-tenant a
 
 ## 6. Not checked
 
-- [U] Whether `--max-turns` and `--permission-prompts none` behave the same in 2.1.347 as in the earlier test of `-p` runs (2.1.318); `--max-turns` is not listed in `claude --help` 2.1.347.
+- Resolved in section 7: `--max-turns` and `--permission-prompts none` on 2.1.347.
 - [U] `codex exec --json` event types, including whether it emits rate-limit information, and what `codex exec review` reviews by default. The Codex window was exhausted during this research.
 - [U] Whether a Codex `workspace-write` sandbox can commit in a linked worktree without an approval prompt (`.git` of a worktree lives in the main checkout).
 - [U] Whether the eng-laws guard can run as a Codex `PreToolUse` hook.
-- [U] Whether background sessions render a status line (and so refresh `rate_limits`).
+- [U] Whether background sessions render a status line (and so refresh `rate_limits`). Still [U] after P0; no longer blocking (section 7.1).
+
+## 7. P0 spike results (2026-12-14)
+
+Claude Code 2.1.347, `claude -p --output-format stream-json --verbose --model sonnet --effort low --permission-prompts none --strict-mcp-config --settings <file>`, prompt on stdin, in a scratch repository with a local bare remote and a linked worktree. 15 runs in all. The script and raw outputs were kept outside the repository; what follows is what they showed.
+
+### 7.1 Claude print mode
+
+| Item | Result |
+|---|---|
+| `--max-turns` | Accepted although `claude --help` does not list it. With `--max-turns 1` and a task needing three tool calls, the run ended with exit 1 and a `result` line `subtype: "error_max_turns"`, `is_error: true`, `terminal_reason: "max_turns"`, `stop_reason: "tool_use"`. `num_turns` was 2: the model made the three calls in parallel in one turn, so the cap bounds turns, not tool calls, and the count can pass the cap by one. |
+| `--permission-prompts none` | A tool use that needs approval is denied at once ("no approval surface in this session; permission request denied automatically"), reported as a `system` line `subtype: "permission_denied"` and in the `result` line's `permission_denials`; the session goes on and exits 0. |
+| `--allowedTools` patterns | One comma-separated argument with spaces inside the parentheses works: `"Bash(ls:*),Bash(git status:*),Bash(git log:*)"` allowed exactly those commands. |
+| Guard under `-p` | The eng-laws plugin is enabled per project on this host (in a local settings file), not per user. Passing `--settings <file>` with `{"enabledPlugins":{"eng-laws@eng-laws":true}}` loaded it: `git push origin HEAD:main`, even when allowed by `--allowedTools "Bash(git push:*)"`, was blocked by the PreToolUse hook ("pushing to 'main' is banned"), listed in `permission_denials`, and the bare remote did not move. |
+| Guard missing once | In 1 of 15 runs the `init` line's `plugins` list did not contain `eng-laws` (that run also listed one plugin the others did not). Five immediate repeats all loaded it. Cause unknown [U]. |
+| Edit of the main checkout's `.git/config` from a linked worktree | Without a deny rule: denied anyway (outside the working directory, flagged as a sensitive file, no approval surface). With `--disallowedTools "Edit(//<abs repo>/.git/**),Write(//<abs repo>/.git/**)"`: denied with "File is in a directory that is denied by your permission settings". The `//` prefix means an absolute path (permissions documentation, "How path patterns match"). The file was unchanged in both runs. |
+| `rate_limit_event` | Present in all 15 runs (one or two per run). Fields: `rate_limit_info.status` (`"allowed"`), `resetsAt`, `rateLimitType`, `overageStatus`, `isUsingOverage`, and `unifiedWindows.five_hour` / `seven_day` with `utilization` (a fraction, e.g. 0.63), `resetsAt` (unix seconds) and `status`. |
+| `--session-id`, `--resume` | `--session-id <uuid>` became the session id in the `init` line. A second `-p` run with `--resume <uuid>` kept the same session id (no fork) and recalled the first run's context; its SessionStart hooks ran with source `resume`. |
+| `--strict-mcp-config` without `--mcp-config` | `init` shows `mcp_servers: []`. |
+| Reduced environment | `env -i HOME PATH LANG TERM USER claude -p ...` ran and answered; the CLI's own login works with only these variables. |
+| `--model`, `--effort` | `--model sonnet` gave `model: "claude-sonnet-5-5"` in `init`. `--effort low` was accepted; its effect is not visible in the stream. Allowed values per `--help`: low, medium, high, xhigh, max. |
+| `init` line | Carries `session_id`, `model`, `claude_code_version`, `permissionMode`, `plugins` and `mcp_servers`. |
+| User plugins in stage sessions | Every run started the owner's other enabled plugins and their SessionStart hooks (five per run), including one that changes the agent's writing style. A stage session is not a clean agent unless its plugins are controlled. Whether `--settings` can disable a user-enabled plugin is [U]. |
+
+Not induced, still [U]: how a run that hits the plan limit ends (it would mean exhausting the owner's plan; `status` values other than `"allowed"` were not seen). Still [U], not tested: whether background sessions refresh the status line's `rate_limits`. Switchyard's usage gate no longer depends on it, because every `-p` run reports `rate_limit_event`; the status-line snapshot stays an optional source between runs.
+
+### 7.2 Plane adapter
+
+The owner's self-hosted Plane serves REST API v1 only (`/api/v2/...` returned 404). v1 work items carry `state` as a state id, `labels` as label ids and `description_html`; lists page by `next_cursor` / `next_page_results`; `GET /projects/<id>/` gives the project `identifier`. `adapters/plane.py` (stdlib) passed all four operations against a scratch project, before and after the review fixes (block-level description parsing, uuid checks on `project` and `ref`, clean errors for network failures): `list` for `ready` returned the two labelled tasks with their kinds (`kind:investigate` read as `investigate`, the other `null`) and not the unlabelled one; `fetch` split the description into brief and criteria; `comment` posted escaped HTML; `set_state` moved a task to In Progress and to Blocked/In Review, after which `list` returned it under those states and no longer under `ready`; `set_state` with `done` was refused with exit 2 before any request.
