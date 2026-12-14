@@ -1,0 +1,158 @@
+# Research: running Claude Code and Codex agents in parallel, and what to reuse
+
+Date: 2026-12-14. Input to `docs/designs/switchyard.md`.
+
+Method. Five open-source projects were shallow-cloned and read at the commits below. Each was read by a separate read-only agent, and the load-bearing claims were then re-read by the author at the cited lines; the ones re-read are marked **(re-read)**. Vendor behaviour comes from the official docs (URLs given) and from local runs of the installed CLIs (Claude Code 2.1.347, Codex CLI 0.169.0), marked **(observed)**. Anything not checked is marked **[U]**.
+
+| Repo | Commit | Licence | Shape |
+|---|---|---|---|
+| smtg-ai/claude-squad | 070eb93 | AGPL-3.0 | Go TUI, tmux + worktrees, ~4.6k lines core |
+| johannesjo/parallel-code | b4c0009 | MIT | Electron + SolidJS desktop app, phone remote |
+| stablyai/orca | 21896d3d | MIT | Electron app + headless server + bots, ~47k files |
+| omnigent-ai/omnigent | 2eb39e5 | Apache-2.0 | Python server + React UI, "meta-harness", alpha |
+| paperclipai/paperclip | 7a5afe42 | MIT | Node server + React UI + Postgres, "agent company" |
+
+## 1. Vendor constraints
+
+### 1.1 Subscription use (Claude)
+
+Claude Code legal and compliance page (https://code.claude.com/docs/en/legal-and-compliance), read 2026-12-14:
+
+- "Anthropic does not permit third-party developers to offer Claude.ai login into their own applications, or to route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users. Moreover, developers may not collect, store, or intermediate Claude.ai credentials or session tokens."
+- It does not prevent "an end user from signing in to the unmodified Claude Code binary with their own Claude subscription".
+- Running Claude Code inside another product: "The Claude Code binary must not be modified" and each end user authenticates with their own credentials.
+- Agent SDK overview: "Unless previously approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits for their products, including agents built on the Claude Agent SDK."
+
+Consequence: drive the unmodified `claude` binary, let the user sign in through Claude Code's own flow, never read `~/.claude/.credentials.json` or the keychain, never call Anthropic endpoints with the user's token, and do not build on the Agent SDK with a subscription login.
+
+Two of the five projects break this:
+- Paperclip reads the OAuth access token from the credentials file or keychain (`packages/adapters/claude-local/src/server/quota.ts:120-122,193`) and calls `https://api.anthropic.com/api/oauth/usage` with it (`:275`) **(re-read)**.
+- Orca does the same (`src/main/rate-limits/providers/claude/claude-oauth-usage-request.ts:24`) and sends the OAuth bearer token (`:90`) with `User-Agent` defaulting to `claude-code/2.1.0` (`:92`) **(re-read)**.
+
+### 1.2 Codex
+
+`codex app-server` is a JSON-RPC server (stdio by default; `--listen` also takes `unix://` or `ws://`). Its `chatgpt` auth mode reuses the Codex login, "tokens persisted and refreshed by Codex" (codex-rs/app-server-protocol `AuthMode`, via Context7 `/openai/codex`). Methods used here: `initialize`, `thread/start`, `thread/resume`, `turn/start`, `account/rateLimits/read`; notifications `turn/started`, `turn/completed`, `account/rateLimits/updated`; approval requests `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`. The official Python SDK (`openai_codex`) wraps it and reuses an existing login.
+
+`codex --help` (0.169.0, observed) lists `app-server` as "[experimental]", and `resume` as "Resume a previous interactive session". `codex exec` has subcommands `resume` and `review` (`codex exec --help`, observed). Parallel Code (`electron/ipc/codex-usage.ts:15,81`) and Orca's fallback read `~/.codex/auth.json` and call `https://chatgpt.com/backend-api/wham/usage` with the token **(re-read, Parallel Code)**; `account/rateLimits/read` gives the same windows without touching the token.
+
+**Observed today:** five parallel read-only `codex exec` runs, one per cloned repository above, each asked to read the source and write a report, hit "You've hit your usage limit" within about six minutes, from a five-hour window that had read 0% just before. Afterwards `account/rateLimits/read` showed the five-hour window at 100% and the weekly window at 16%. The five runs' logs, which include the file contents Codex read, totalled about 5.4 MB. Parallel runs need a usage gate before dispatch and a bound on how much each run may read, not only a report afterwards.
+
+### 1.3 Claude Code primitives that already exist
+
+Agent view (https://code.claude.com/docs/en/agent-view) and the CLI reference:
+
+- `claude --bg "<prompt>"` starts a background session under a supervisor daemon. `claude agents --json [--all]` is "the supported way to read session state from outside Claude Code". Each entry has `id`, `sessionId`, `cwd`, `name`, `state` (`working`, `blocked`, `done`, `failed`, `stopped`), and while the process lives `status` (`busy`, `waiting`, `idle`) and `waitingFor` (`permission prompt`, `input needed`, ...). `claude attach|logs|stop|respawn|rm <id>` manage sessions; `claude rm` also removes the session's worktree when that is safe.
+- `--worktree <name>` creates `.claude/worktrees/<name>` on branch `worktree-<name>`.
+- Workspace trust: `--bg` and interactive runs need the folder trusted; trust is keyed on the repository root and a worktree uses its main checkout's root (permissions docs). `-p` skips the trust check (worktrees docs).
+
+**Observed (spike, one run each):**
+- `claude --bg` in a never-trusted folder exits with `Workspace not trusted. Run claude in <path> once and accept the trust prompt, then retry.`
+- In a trusted repository, `claude --bg --worktree spike1 --name spike1 --settings <file> "<prompt>"` started; `claude agents --json --all` then showed `state: done, status: idle`.
+- Hooks passed with `--settings` ran inside the background session: `SessionStart` and `Stop` arrived with `session_id`, `cwd` and `last_assistant_message`. The settings reference confirms "Hooks merge across files rather than replacing each other", so per-launch hooks do not touch the user's settings. `statusLine` is a single value and is replaced instead.
+- `claude --bg --resume <sessionId> "<follow-up>"` delivered the follow-up, but because the first process was still alive (idle) it started a copy with a new session id, as `--help` says. A session must be stopped before it is resumed under the same id.
+- `claude logs <id>` returns raw terminal output (ANSI), not structured events.
+- `claude rm <id>` removed the worktree and its `worktree-*` branch.
+- `claude -p ... --output-format stream-json --verbose` emitted a `rate_limit_event` line with `rate_limit_info.unifiedWindows.five_hour.utilization`, `seven_day.utilization`, `resetsAt` and `status` (2.1.347). This is CLI output, not a token read. It is not described in the pages read, so a parser must tolerate its absence.
+- `--bare` never reads OAuth or the keychain (`claude --help`), so it cannot run on a subscription, and it skips hooks and CLAUDE.md, so the laws would not load.
+
+Status line: the `rate_limits` field (`five_hour`, `seven_day`, `used_percentage`, `resets_at`) is present for Pro/Max/Ultra logins after the first response (statusline docs). An existing personal script reads it from a status-line snapshot; it is only as fresh as the last render.
+
+## 2. How each project does the parts we need
+
+### 2.1 Starting and talking to agents
+
+| Project | Claude Code | Codex |
+|---|---|---|
+| Claude Squad | interactive TUI in tmux: `tmux new-session -d -s <name> -c <dir> <program>` (`session/tmux/tmux.go:43`); prompts typed with send-keys | same |
+| Parallel Code | interactive TUI in node-pty (`electron/ipc/pty.ts:963`); headless helpers `claude -p ... --output-format stream-json` (`electron/documents/agents.ts:80-112`); chat view on the Agent SDK | TUI in PTY; chat via `codex app-server` (`thread/start`, `turn/start`, `turn/completed` in `electron/ipc/codex-chat.ts`) |
+| Orca | TUI in PTY plus hooks | TUI with hooks, or `codex app-server` for structured sessions (`src/main/codex/structured/...`) |
+| Omnigent | TUI in a private tmux server, output read from the transcript JSONL and hook records | `codex app-server --listen`, TUI attached with `--remote` |
+| Paperclip | `claude --print --output-format stream-json --verbose [--resume id] [--max-turns n] [--append-system-prompt-file f] [--mcp-config f --strict-mcp-config]`, prompt on stdin (`packages/adapters/claude-local/src/server/execute.ts:883-910`, stdin at `:1009`) **(re-read)** | `codex exec --json ... -` and `codex exec resume <id> -` (`packages/adapters/codex-local/src/server/codex-args.ts:47,73`) |
+
+None of the five starts Claude background sessions or reads `claude agents --json` (searched all five; Orca only lists `--bg` among known flags in `src/shared/agent-status/title/claude-cli-option-grammar.ts:94` and `src/shared/agent-launch/permissions/agent-permission-args.ts:37`).
+
+### 2.2 Knowing whether an agent is working, waiting or done
+
+- Claude Squad hashes `tmux capture-pane` every 500 ms; a changed hash means running, an unchanged one means ready (`tmux.go:214-266`). It detects a permission prompt by hard-coded UI text such as `"No, and tell Claude what to do differently"` (`:255`) **(re-read)**, which breaks when the CLI changes its wording. Its daemon presses Enter on any detected prompt.
+- Parallel Code installs hooks per launch with `--settings` for Claude and `-c hooks.<Event>=...` for Codex, never editing user config (`electron/agent-hooks/claude-settings.ts:3-7`, `codex-hooks.ts:126-139`) **(re-read, Claude part)**. A small POSIX hook script prints `{}` first (fail-open), then posts the payload to a loopback server with a per-launch random token (`hook-script.ts:308-333`, `server.ts:170-220`). States are only `working | waiting | done`. Codex has no failure hook, so failed Codex turns are detected by screen-scraping (`codex-turn-watch.ts:430-436`).
+- Orca uses hooks plus OSC 7501, a status protocol that Claude Code (since 2.1.295 per Orca's own matrix) and Codex write into the terminal stream (`src/main/agent-hooks/README.md`) **(re-read)**. The hook code is about 26k lines plus 24k for normalising about 25 agents.
+- Omnigent tails the Claude transcript JSONL and hook records; for Codex it uses app-server notifications.
+- Paperclip uses process exit and the stream-json result.
+
+### 2.3 Worktrees and pull requests
+
+- Paths: Claude Squad `<configDir>/worktrees/<branch>_<hex>`; Parallel Code `<repo>/.worktrees/<branch>`; Claude Code `--worktree` uses `.claude/worktrees/<name>`.
+- Parallel Code links git-ignored directories into a worktree: `node_modules` gets one symlink per package entry rather than one for the whole directory, because Vite writes caches through it (`electron/ipc/worktree-node-modules.ts:5-11`).
+- PRs: in Parallel Code, Orca and Paperclip the agent runs `gh pr create` itself and the app detects the PR afterwards (by `gh` or by parsing command output). Orca's UI path runs `gh pr create --repo --base --title --body-file` (`src/main/github/client/create/create-github-pull-request.ts:95-110`).
+- Claude Squad commits with `--no-verify` (`session/git/worktree_git.go:90,139`) **(re-read)** and opens a branch URL instead of a PR.
+
+### 2.4 Trackers
+
+- Orca has no common provider interface: `TaskProvider = 'github' | 'gitlab' | 'linear' | 'jira'` plus separate item types per provider (`src/shared/work-items/task-providers.ts:1-3`). The GitHub integration alone is about 32k lines.
+- Paperclip keeps its own `issues` table (statuses backlog, todo, in_progress, in_review, done, blocked, cancelled), duplicating the user's tracker. Its claim is one conditional `UPDATE ... WHERE status IN (...) AND (assignee IS NULL OR ...)` that returns the row or nothing (`server/src/services/issues.ts`, `checkout`, around line 13630).
+- Omnigent has `projects` and `project_tickets` tables of its own.
+
+### 2.5 Usage and caps
+
+- Parallel Code reads Claude usage from the status line's `rate_limits`, wrapping the user's own status line command so it still runs (`electron/ipc/claude-usage.ts:1-13`, `electron/agent-hooks/claude-settings.ts:59-71`) **(re-read)**.
+- Omnigent: `max_tool_calls_per_session` (`policies/builtins/safety.py:124`) and `cost_budget(max_cost_usd, ...)` (`policies/builtins/cost.py:417-470`) are evaluated by a server-side policy engine with ALLOW/ASK/DENY; scheduled tasks carry `max_cost_usd` and `overlap_mode` (allow/skip/queue).
+- Paperclip: `budget_policies` with `warnPercent` and `hardStopEnabled`, enforced in `server/src/services/budgets.ts`.
+- On a subscription, dollar caps do not apply; the bounds available are turns (`--max-turns`, print mode), wall-clock time and the plan's own windows.
+
+### 2.6 Review
+
+- Parallel Code: diff viewer with line comments compiled into one prompt sent back to the agent; a read-only "consult" second opinion run as `claude -p ... --tools "Read,Grep,Glob" --strict-mcp-config --no-session-persistence` or `codex exec --json --ephemeral --sandbox read-only -c mcp_servers={}` (`electron/ipc/ask-code.ts:185-215,380-395`).
+- Omnigent's cross-vendor review rule ("review is ALWAYS done by a DIFFERENT vendor than the implementer") is in the coordinator's prompt only (`examples/polly/config.yaml:182-199`) **(re-read)**; no code checks it.
+
+### 2.7 Web UI and remote access
+
+- Parallel Code's phone remote: Node `http` + `ws`, random 24-byte token compared with `timingSafeEqual`, browser Origin allow-list and DNS-rebinding defence, default bind `0.0.0.0` (`electron/remote/server.ts`, 3,154 lines, coupled to the desktop renderer).
+- Orca `orca serve`: a headless server with a browser bundle of the full renderer, paired with end-to-end encryption.
+- Omnigent: FastAPI, SSE per session, a WebSocket for the session list, xterm.js over tmux control mode.
+- Paperclip: `ws` live events, SSE only for chat.
+
+## 3. Size
+
+| Project | Relevant size |
+|---|---|
+| Claude Squad | ~4.6k lines Go in total |
+| Parallel Code | agent hooks ~1.75k lines (non-test); remote server 3.2k; PTY 1.9k |
+| Orca | `src/main/runtime` 447k lines; hooks 26k + 24k; GitHub 32k; rate limits 25k |
+| Omnigent | `omnigent/` 800k lines; native Claude + Codex harnesses 63k |
+| Paperclip | `packages/adapters` 42k; `services/issues.ts` 16k; `heartbeat_runs` table ~100 columns; 539 migrations |
+
+Most of that size handles many agents, terminals, mobile clients, multi-tenant accounts and remote hosts. A single-owner orchestrator over two CLIs needs a small part of it.
+
+## 4. Worth reusing (ideas; code only where the licence allows and it is small)
+
+1. Claude: `claude -p --output-format stream-json --verbose` with `--max-turns`, `--session-id`/`--resume`, prompt on stdin (Paperclip). Exit code, `result` line and `rate_limit_event` give outcome, turns and usage from the CLI itself.
+2. Claude: `claude agents --json --all` for sessions the user started by hand (none of the five uses it).
+3. Codex: `codex exec --json` / `codex exec resume` for bounded stages; `codex app-server` `account/rateLimits/read` for usage without reading `auth.json`.
+4. Per-launch hooks via `--settings` (Claude) and `-c hooks.*` (Codex), fail-open script, loopback receiver with a random token (Parallel Code), if push events are ever needed.
+5. Read-only reviewer command lines (Parallel Code consult).
+6. Claim by conditional update (Paperclip), here on our own run table.
+7. Adapter result shape: exit code, usage, session id, error kind (Paperclip `AdapterExecutionResult`), trimmed.
+8. Task field set: `{id, identifier, title, state, url, labels, assignee, branchName}` (Orca `LinearIssue` / `GitHubWorkItem`).
+9. Automation run vocabulary: `pending, dispatching, completed, skipped_*, dispatch_failed` and a derived `waiting {on: permission|question}` (Orca `AutomationRun`), and Omnigent's `overlap_mode`.
+10. Web security for a local server: random token, constant-time compare, Host and Origin checks (Parallel Code).
+
+## 5. Pitfalls seen
+
+1. Reading subscription tokens and calling private endpoints (Paperclip, Orca, Parallel Code's Codex usage). Breaks the Claude terms quoted in 1.1.
+2. Screen-scraping UI text for status (Claude Squad, Parallel Code's Codex turn watch). Breaks on CLI updates.
+3. Auto-pressing Enter on permission prompts (Claude Squad `--autoyes`, daemon).
+4. `--no-verify` commits (Claude Squad).
+5. Rules that exist only in a prompt (Omnigent cross-vendor review).
+6. Per-provider code with no shared interface (Orca trackers).
+7. Copying the tracker into a local issues table (Paperclip, Omnigent).
+8. Very wide run tables and recovery machinery for multi-tenant, multi-host cases (Paperclip, Orca).
+9. One monolithic remote server coupled to a desktop renderer (Parallel Code).
+10. Hidden cost of parallelism: usage windows can empty within minutes (1.2).
+
+## 6. Not checked
+
+- [U] Whether `--max-turns` and `--permission-prompts none` behave the same in 2.1.347 as in the earlier test of `-p` runs (2.1.318); `--max-turns` is not listed in `claude --help` 2.1.347.
+- [U] `codex exec --json` event types, including whether it emits rate-limit information, and what `codex exec review` reviews by default. The Codex window was exhausted during this research.
+- [U] Whether a Codex `workspace-write` sandbox can commit in a linked worktree without an approval prompt (`.git` of a worktree lives in the main checkout).
+- [U] Whether the eng-laws guard can run as a Codex `PreToolUse` hook.
+- [U] Whether background sessions render a status line (and so refresh `rate_limits`).
