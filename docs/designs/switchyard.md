@@ -1,0 +1,499 @@
+# Switchyard: parallel agent runs from tracker to pull request, with a web dashboard
+
+Switchyard is a codename. Status: DRAFT 2, design only, no code. Draft 2 applies the owner's decisions of 2026-12-14 (section 14). Tracked in Plane project SWYD: SWYD-1 (this design), SWYD-2 to SWYD-6 (phases P0 to P4), SWYD-7 (law change). Evidence: `docs/research/agent-orchestrators.md` (cited below as R§n). Supersedes the unmerged `docs/designs/unattended-runner.md` (draft 2, branch `feat/unattended-runner`); what it keeps from that design is listed in section 13.
+
+## 1. Problem
+
+The owner runs Claude Code and Codex sessions by hand, one terminal at a time, across several projects, usually over SSH into a Linux (WSL) host from another machine. They want to:
+
+- hand tasks from their tracker to agents that run in parallel, unattended, each in its own worktree, and get pull requests back for review;
+- see on one web page what work is in progress, which agents are running or waiting, which PRs are ready to review, and how much of each subscription is used;
+- use any tracker (Plane today), avoid vendor lock-in, and pay only through their existing Claude and Codex subscriptions, not API keys;
+- view and edit the laws that agents follow.
+
+The human gates stay where the laws put them: the owner approves the plan (the ticket's acceptance criteria) before a run and reviews and merges the PR after it. Agents never merge, never push the default branch, never set Done.
+
+## 2. Non-goals (v1)
+
+- No hosted service, no multi-user accounts, no mobile app, no desktop app. One owner, one host, a browser.
+- No own issue tracker. The tracker stays the source of truth for tasks (R§5.7).
+- No terminal emulator in the browser in v1 (section 9.4).
+- No agents other than Claude Code and Codex, and in v1 (P1 to P3) Codex runs no stages: Claude authors and reviews; Codex appears only in the usage panel. Codex stages come in P4 (owner decision). No model API calls by Switchyard itself.
+- No auto-merge, no auto-Done, no production actions.
+- No roadmap decomposition by agents: no source read shows an agent delivering a multi-ticket roadmap unattended end to end; it stays a later stage.
+
+## 3. Constraints that shape the design
+
+| # | Constraint | Source |
+|---|---|---|
+| C1 | Run the unmodified `claude` binary; the user signs in through Claude Code's own flow; never read, store or relay subscription tokens; no Agent SDK with a subscription login. | R§1.1 |
+| C2 | Codex: use its own login through its own CLI and app-server; do not read `~/.codex/auth.json`. | R§1.2 |
+| C3 | Usage windows can empty within minutes when runs are parallel; check usage before every dispatch. | R§1.2 (observed) |
+| C4 | `claude --bg` and interactive runs need the project trusted once; `-p` does not. Trust covers the repository and its worktrees. | R§1.3 |
+| C5 | Laws: worktree per change; agents load the laws (no `--bare`); two cold reviews before In Review; no merge, no default-branch push, no Done by agents, enforced mechanically and shown to block; unattended loops capped and logged (Delegation, "Autonomy ends at the PR": a draft on branch `docs/autonomy-ends-at-pr`, not yet in the laws; P3 does not start until it is merged). | ENGINEERING_LAWS.md |
+| C6 | The owner reaches the host over SSH from another machine. | owner |
+| C7 | This repository is public: no private project names, paths or hosts in code or docs. | repo rule |
+
+## 4. Decisions
+
+| # | Decision | Why | Evidence |
+|---|---|---|---|
+| D1 | One long-running local process (`switchyard serve`) holds the scheduler and the web server. Python 3.11+, standard library only in v1. | The repo's hooks are stdlib Python; the work is starting CLIs and reading their output, which needs no framework. One process means no IPC and no broker. | `hooks/*.py` |
+| D2 | Unattended stages run in print mode: `claude -p --output-format stream-json --verbose` (and, from P4, `codex exec --json`), one process per stage, prompt on stdin, cwd = the run's worktree. | Print mode gives a turn cap (`--max-turns`), an exit code, a final `result` line and a `rate_limit_event` with plan usage, all from the CLI itself; it skips the trust dialog. A background session gives none of the cap and needs trust. | R§1.3, R§2.1 (Paperclip uses the same flags) |
+| D3 | Sessions the owner starts by hand are shown, not driven: `claude agents --json --all`, grouped by project. Actions are "copy `claude attach <id>`" and "stop" (`claude stop <id>`). | Free visibility of work that already exists, using the supported interface. Driving interactive sessions means screen-scraping or prompt automation (R§5.2, R§5.3). | R§1.3 |
+| D4 | Human takeover of a run: a run waiting on a `needs_input` stage shows its session id and the command `cd <worktree> && claude --resume <id>` (from P4 also `codex resume <id>`); the owner can also type an answer in the page, which starts one more stage with `--resume` and the answer. | Uses the CLI's own resume; no terminal emulation; works over the owner's SSH session. | R§1.3 (resume observed) |
+| D5 | Source of truth: tasks in the tracker; branches, PRs and checks in git and the git host; live session state in the agent CLI. Switchyard stores only what nothing else holds: runs, stages and an append-only event log. Derived values (PR link, CI state, current usage) are computed on read. | One owner per fact; nothing to drift. Matches the earlier runner design (its D3). | R§5.7 |
+| D6 | Trackers are external commands speaking JSON on stdin/stdout. The core ships no tracker client; a Plane adapter ships as a separate script under `adapters/`. | Any tracker in any language without touching the core; vendor code stays out of the core. Avoids Orca's shape (R§2.4). | unattended-runner D4 |
+| D7 | Agents are in-process drivers behind one small interface (section 6.2). CLI-specific knowledge lives only in the driver modules and their recorded fixtures. In v1 the Claude driver implements all four methods; the Codex driver implements only `probe_usage` and `hand_sessions` (returning `[]`), and gains `argv` and `observe` in P4. | Two drivers exist from P1 (Claude for runs, Codex for the usage panel); CLI changes touch one file each. | R§2.1 |
+| D8 | The git host is GitHub through the `gh` CLI, as plain functions (push a run branch, create a PR, find PR by branch, list open PRs, checks). No interface until a second host exists. | Smallest sufficient; `gh` is already how all reference projects read PRs. | R§2.3 |
+| D9 | The pipeline is data: per task kind, an ordered list of stage specs in config, plus what the pipeline produces (`pr` or `report`). Kinds are named by the owner; the shipped config has `deliver` (author, defect review, criteria check, at most one fix, final check; output `pr`) and `investigate` (a read-only investigation, then an answers check; output `report`). The runner is one generic stage executor plus outcome rules. | Stages can be added, removed or re-assigned to another agent by editing config, not code (Declarative Before Imperative). | laws; unattended-runner section 4 |
+| D10 | Reviews in v1 are fresh Claude sessions: each review stage is a new `claude -p` process with read-only tools, no session history and only the diff and criteria in its prompt, so it is cold in the laws' sense (separate context, minimal input, read-only). Cross-vendor review (a stage `agent` that resolves to the non-author agent, checked in code) is deferred to P4 with Codex. | Owner decision: Claude authors and reviews for now. A separate process with no shared history meets Cold Review; vendor diversity is an addition, not a requirement of the laws. | R§2.6, R§5.5; laws "Cold Review" |
+| D11 | Usage: Claude windows from `rate_limit_event` lines of our own runs, and from the owner's status-line snapshot when present (newest wins); Codex windows from `codex app-server` `account/rateLimits/read`. Each reading carries its source and time; the page shows staleness. The scheduler does not start a stage when the agent's newest reading is at or above the configured ceiling. When there is no reading, or the newest is older than the maximum age and a probe gives none (Claude has no probe without a turn), at most one stage of that agent runs at a time; its own `rate_limit_event` supplies the next reading. | Only CLI-supplied data (C1, C2). The gate is the response to C3. `codex --help` (0.169) labels `app-server` "[experimental]", so the probe is isolated in the Codex driver and a failed probe counts as an unknown reading, not as zero. | R§1.2, R§1.3, R§2.5 |
+| D12 | Caps per stage: turns (Claude `--max-turns`) and wall-clock seconds (both agents, enforced by killing the stage's process group). Caps per run: total turns and total seconds. No dollar caps on subscriptions. | Same as the earlier design (its D6); dollars do not apply on a subscription. | R§2.5 |
+| D13 | Web UI: static HTML + vanilla JS, no build step, served by the same process; JSON API plus one Server-Sent Events stream. Binds `127.0.0.1` only; remote use through `ssh -L`. A random token is required on every API call; Host and Origin are checked. | Works over SSH from any machine (C6) with no new attack surface beyond SSH. `http.server` "is not recommended for production. It only implements basic security checks" (CPython docs, https://docs.python.org/3/library/http.server.html), so it is used only on loopback, never with `SimpleHTTPRequestHandler` (it follows symlinks), and no request data is written into headers (header-injection note in the same docs). | R§2.7 |
+| D14 | Laws are files in git. The laws view reads the pinned laws file; an edit is committed on a branch in a worktree of the laws repository and opened as a PR. No laws database. | Law changes get the same review as code; one copy, no drift. | laws (Record, Provenance) |
+| D15 | Enforcement does not rely on prompts: agents only edit and commit in their worktree; Switchyard alone talks to the tracker and the git remote (it pushes the run branch and opens the PR, section 7.4). Sessions get `--strict-mcp-config` with no servers and allow lists without `git push`, `git config`, `gh` or interpreters; the guard hook and deny rules are a second layer; git hooks (`core.hooksPath`) refuse default-branch pushes from any process; and Codex runs no stages until P4, whose selftest must show the blocks for Codex first (section 10). | The laws' "apply means tested". | unattended-runner D7; R§6 |
+
+## 5. Architecture
+
+```
+  browser (owner's machine) --ssh -L--> 127.0.0.1:<port>
+                                            |
+                         switchyard serve (one process)
+   +------------------+---------------------+--------------------+-----------------+
+   | web (http.server)| scheduler + runner  | drivers            | store (sqlite3) |
+   | JSON, SSE, static| queue, gates, stages| claude.py codex.py | runs, stages,   |
+   +------------------+---------------------+--------------------+ events          |
+            |                  |                      |            +-----------------+
+            |          tracker command          claude / codex CLIs (user's logins)
+            |          (adapters/plane.py,      git worktree, gh
+            |           local file tracker)
+```
+
+Modules (`switchyard/`), each with one job:
+
+| Module | Job | Target size (v1) |
+|---|---|---|
+| `config.py` | parse `switchyard.toml` (tomllib) into the config dataclasses; reject invalid config at start, including the forbidden tool entries of section 10 | 200 |
+| `model.py` | dataclasses and literals in section 6 | 150 |
+| `store.py` | sqlite3 schema, inserts, the claim, queries | 200 |
+| `drivers/claude.py`, `drivers/codex.py` | build argv, parse output lines, usage probe, list hand-started sessions | 200 each |
+| `tracker.py` | run the tracker command, validate JSON; `local` file tracker for tests | 120 |
+| `githost.py` | `gh` calls | 100 |
+| `worktrees.py` | `git worktree add/remove`, per-project setup commands | 120 |
+| `runner.py` | execute one stage: spawn, stream, caps, map exit to status | 200 |
+| `pipeline.py` | run a run: stage order, outcome rules, records to tracker | 200 |
+| `scheduler.py` | dispatch loop, gates, concurrency | 150 |
+| `web.py` + `static/` | API, SSE, token, Host/Origin checks; one HTML page, one JS file | 250 + 400 JS |
+| `selftest.py` | section 10 | 150 |
+
+The sizes are budgets: a module that outgrows its budget by half is a signal to look for over-building before adding more.
+
+## 6. Data model
+
+### 6.1 Configuration (`switchyard.toml`, versioned by the owner, outside this repo)
+
+```toml
+[server]
+port = 8790                       # binds 127.0.0.1 only
+state_dir = "~/.local/state/switchyard"   # sqlite file and stage logs
+
+# Values below are the initial values of section 14.2, not measurements.
+[usage]
+ceiling_pct = { five_hour = 80, seven_day = 85 }   # no new stage at or above
+max_age_s = 900                   # older readings count as unknown
+
+[limits]
+max_parallel = 2                  # stages running at once, all projects
+max_parallel_per_agent = { claude = 2 }
+max_diff_bytes = 200000            # review stages get the diff inline; a larger diff fails the stage
+
+[agents.claude]
+command = "claude"                # path or name on PATH
+# Tool lists per role, passed as --allowedTools / --disallowedTools. Switchyard appends the deny
+# rules of section 10; an entry in the fixed forbidden set (section 10) is rejected at start.
+roles.write = { allow = ["Read", "Grep", "Glob", "Edit", "Write", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git add:*)", "Bash(git commit:*)"] }
+roles.read  = { allow = ["Read", "Grep", "Glob", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)"], deny = ["Edit", "Write", "NotebookEdit"] }
+[agents.codex]
+command = "codex"                 # v1: usage panel only; runs no stages until P4
+
+[trackers.plane]
+command = ["python3", "/path/to/adapters/plane.py"]   # JSON protocol, section 6.3
+# The adapter maps the abstract states (ready, in_progress, in_review) to Plane names and reads
+# its token, base URL, workspace and the ready label (agent-ready) from its own environment.
+
+[laws]                            # P4: the laws view and editor (section 9.3)
+repo = "/abs/path/to/laws/checkout"
+file = "ENGINEERING_LAWS.md"
+
+[[projects]]
+id = "example"
+repo = "/abs/path/to/checkout"    # main checkout; must be trusted once for interactive claude
+default_branch = "main"
+tracker = "plane"
+tracker_project = "EXAMPLE"       # passed through to the adapter
+author = "claude"
+worktree_setup = []               # argv lists run in a new worktree, e.g. [["npm", "ci"]]
+auto_dispatch = false             # true: the scheduler pulls ready + approved tasks without a click
+default_kind = "deliver"          # pipeline for tasks the tracker does not tag with a kind
+worktree_dir = ".claude/worktrees" # relative to repo
+branch = "agent/{key}-{run8}"      # placeholders {key}, {run8}; must contain {run8} so every run gets a new branch
+extra_allow = { write = [], read = [] }   # project tools added to the agent's role lists, e.g. ["Bash(npm test)"]; see section 10
+
+# One pipeline per task kind; the kind names are the owner's. A missing or zero cap anywhere is rejected at start.
+# Any stage may also set model = "<name>" and effort = "<level>"; unset means the CLI's default.
+[pipelines.deliver]
+output = "pr"                     # must contain a write stage; Switchyard pushes and opens the PR
+run_caps = { turns = 215, seconds = 9900 }
+[[pipelines.deliver.stages]]
+name = "author";         role = "write"; agent = "author"; prompt = "prompts/author.md";      caps = { turns = 50, seconds = 2700 }; asks = true
+[[pipelines.deliver.stages]]
+name = "defect_review";  role = "read";  agent = "claude"; prompt = "prompts/review.md";      caps = { turns = 25, seconds = 900 }
+[[pipelines.deliver.stages]]
+name = "criteria_check"; role = "read";  agent = "claude"; prompt = "prompts/criteria.md";    caps = { turns = 25, seconds = 900 }
+[[pipelines.deliver.stages]]
+name = "fix";            role = "write"; agent = "author"; prompt = "prompts/fix.md";         caps = { turns = 40, seconds = 1800 }; when = "on_findings"; asks = true
+[[pipelines.deliver.stages]]
+name = "final_check";    role = "read";  agent = "claude"; prompt = "prompts/criteria.md";    caps = { turns = 25, seconds = 900 }; when = "after_fix"
+
+[pipelines.investigate]
+output = "report"                 # read stages only; the report is posted to the ticket, no PR
+run_caps = { turns = 125, seconds = 6300 }
+[[pipelines.investigate.stages]]
+name = "investigate";    role = "read";  agent = "author"; prompt = "prompts/investigate.md"; caps = { turns = 50, seconds = 2700 }; asks = true
+[[pipelines.investigate.stages]]
+name = "criteria_check"; role = "read";  agent = "claude"; prompt = "prompts/answers.md";     caps = { turns = 25, seconds = 900 }
+```
+
+Each review stage is a new process with no `--resume`, so it shares no history with the author (D10).
+
+### 6.2 Types (`switchyard/model.py`)
+
+```python
+AgentName = Literal["claude", "codex"]                    # keys of DRIVERS in drivers/__init__.py
+Role = Literal["write", "read"]                           # read: read-only tools or sandbox
+StageWhen = Literal["always", "on_findings", "after_fix"]
+StageStatus = Literal["queued", "running", "succeeded", "needs_input", "capped", "failed", "stopped"]
+Outcome = Literal["review_ready", "checks_failed", "capped", "failed", "stopped"]
+UsageWindowName = Literal["five_hour", "seven_day"]
+
+@dataclass(frozen=True)
+class Caps:
+    turns: int                     # Claude --max-turns; Codex has no turn flag in exec mode, so only seconds bind
+    seconds: int                   # wall clock of the stage process, enforced by the runner; run caps sum stage values only
+
+@dataclass(frozen=True)
+class StageSpec:
+    name: str
+    role: Role
+    agent: Literal["author"] | AgentName   # "author" = the project's author agent; P4 may add a non-author choice
+    prompt: str                    # template path; placeholders listed in section 7.3
+    caps: Caps
+    when: StageWhen = "always"
+    asks: bool = False             # may stop with questions for the owner; only such stages are resumed by an answer
+    model: str | None = None       # Claude --model, Codex -m (P4); None = the CLI's default
+    effort: str | None = None      # Claude --effort; Codex: P4; None = the CLI's default
+
+@dataclass(frozen=True)
+class Pipeline:                    # one per task kind, from [pipelines.<kind>]
+    output: Literal["pr", "report"]   # pr: at least one write stage; report: read stages only (checked at start)
+    run_caps: Caps
+    stages: tuple[StageSpec, ...]
+
+@dataclass(frozen=True)
+class Project:
+    id: str
+    repo: str
+    default_branch: str
+    tracker: str
+    tracker_project: str
+    author: AgentName
+    worktree_setup: tuple[tuple[str, ...], ...] = ()
+    auto_dispatch: bool = False
+    default_kind: str = "deliver"
+    worktree_dir: str = ".claude/worktrees"
+    branch: str = "agent/{key}-{run8}"
+    extra_allow: dict[Role, tuple[str, ...]] = field(default_factory=dict)
+
+@dataclass(frozen=True)
+class RoleTools:
+    allow: tuple[str, ...]
+    deny: tuple[str, ...] = ()
+
+@dataclass(frozen=True)
+class AgentConfig:
+    name: AgentName
+    command: str
+    roles: dict[Role, RoleTools]   # empty for an agent that runs no stages (Codex in v1)
+
+@dataclass(frozen=True)
+class Task:                        # from the tracker; stored only as Run.task_snapshot
+    ref: str                       # tracker id, opaque
+    key: str                       # human identifier, e.g. "EX-12"
+    title: str
+    url: str
+    state: str                     # tracker state name
+    kind: str | None               # a pipeline name; None = the project's default_kind
+    brief: str                     # problem, rationale, constraints
+    criteria: tuple[str, ...]      # pr pipelines: checkable criteria; report pipelines: questions to answer
+    plan_approved: bool            # gate 1; the adapter decides how the tracker marks it
+
+@dataclass(frozen=True)
+class UsageReading:
+    agent: AgentName
+    window: UsageWindowName
+    used_pct: float
+    resets_at: int                 # unix seconds
+    source: Literal["claude_rate_limit_event", "claude_statusline", "codex_app_server"]
+    observed_at: int
+
+@dataclass(frozen=True)
+class Observation:                 # what a driver extracts from one output line
+    kind: Literal["session", "turn", "usage", "result", "error"]
+    session_id: str | None = None
+    usage: tuple[UsageReading, ...] = ()
+    ok: bool | None = None         # for result
+    text: str | None = None        # final message for result, message for error
+    error_kind: Literal["rate_limited", "auth", "max_turns", "other"] | None = None
+
+@dataclass(frozen=True)
+class HandSession:                 # a session the owner started (Claude agent view)
+    agent: AgentName
+    id: str
+    session_id: str | None
+    cwd: str
+    name: str | None
+    state: str                     # working | blocked | done | failed | stopped
+    waiting_for: str | None
+
+class Driver(Protocol):
+    name: AgentName
+    def argv(self, spec: StageSpec, prompt_file: str, session_id: str | None, resume: bool) -> list[str]: ...  # Codex: P4
+    def observe(self, line: str) -> list[Observation]: ...                                                    # Codex: P4
+    def probe_usage(self) -> list[UsageReading]: ...      # Claude returns [] (no probe without a turn)
+    def hand_sessions(self) -> list[HandSession]: ...     # Codex returns [] in v1
+```
+
+`argv` and `observe` are pure functions, tested against recorded output files (section 11).
+
+### 6.3 Tracker command protocol
+
+One executable per tracker. It reads one JSON object on stdin and writes one JSON object on stdout. Non-zero exit means failure; stderr is logged.
+
+| `op` | request fields | response |
+|---|---|---|
+| `list` | `project`, `state` (`ready` \| `in_progress` \| `in_review`, mapped by the adapter) | `{"tasks": [Task, ...]}` (without `brief` and `criteria` if the tracker makes them expensive) |
+| `fetch` | `project`, `ref` | `Task` |
+| `comment` | `project`, `ref`, `body` (markdown) | `{}` |
+| `set_state` | `project`, `ref`, `state` (`in_progress` \| `in_review`) | `{}` |
+
+There is no `set_state` value for Done or closed, so Switchyard cannot send one. The Plane adapter reads its token, base URL and workspace from the environment, never from Switchyard's config. Readiness is one label, `agent-ready` (owner decision): the owner adds it when the acceptance criteria are final, so it also means plan approval. `list` with `state = ready` returns open tasks that carry the label and are not in progress or in review; `plan_approved` is true exactly when the label is present. `kind` is the name after a `kind:` label (for example `kind:investigate`), or null. A `local` tracker (a JSON file) ships for tests.
+
+### 6.4 Store (`state_dir/switchyard.sqlite3`)
+
+```sql
+CREATE TABLE runs (
+  id            TEXT PRIMARY KEY,          -- uuid
+  project       TEXT NOT NULL,
+  task_ref      TEXT NOT NULL,
+  task_snapshot TEXT NOT NULL,             -- JSON Task as given to the agents (audit: what they were told)
+  author        TEXT NOT NULL,             -- AgentName
+  worktree      TEXT NOT NULL,             -- absolute path
+  branch        TEXT NOT NULL,             -- agent/<key>-<run8>, new for every run
+  base_commit   TEXT NOT NULL,             -- origin/<default_branch> commit the branch started from
+  started_at    INTEGER NOT NULL,
+  ended_at      INTEGER,
+  outcome       TEXT                       -- Outcome, set once when the run ends; NULL while running or waiting for an answer
+);
+-- The claim: at most one active run per task. INSERT fails if one exists.
+CREATE UNIQUE INDEX one_active_run ON runs(project, task_ref) WHERE ended_at IS NULL;
+
+CREATE TABLE stages (
+  run_id      TEXT NOT NULL REFERENCES runs(id),
+  seq         INTEGER NOT NULL,
+  name        TEXT NOT NULL,
+  agent       TEXT NOT NULL,
+  session_id  TEXT,
+  status      TEXT NOT NULL,               -- StageStatus
+  started_at  INTEGER,
+  ended_at    INTEGER,
+  turns       INTEGER,
+  exit_code   INTEGER,
+  output      TEXT,                        -- final message; full stream in state_dir/logs/<run>/<seq>.jsonl
+  cli_version TEXT,                        -- from the init line, for the regression corpus
+  PRIMARY KEY (run_id, seq)
+);
+
+CREATE TABLE events (                      -- append-only; the "logs what it did" record
+  id     INTEGER PRIMARY KEY,
+  at     INTEGER NOT NULL,
+  run_id TEXT,
+  kind   TEXT NOT NULL,                    -- see list below
+  data   TEXT NOT NULL                     -- JSON
+);
+```
+
+Event kinds: `dispatch_refused` (with the gate that refused), `run_started`, `stage_started`, `stage_ended`, `usage` (one `UsageReading`), `tracker_call`, `tracker_error`, `owner_action` (stop, answer, dispatch), `run_audit` (at the end of a run: PR state from `gh`, task state from the tracker, whether the run's branch head differs from `base_commit` and is reachable from `origin/<default_branch>`; a merged PR, a Done task or such a head is a gate crossing), `run_ended`. The current usage per agent and window is the newest `usage` event; nothing else stores it.
+
+### 6.5 State machines
+
+Stage: `queued -> running -> succeeded | needs_input | capped | failed | stopped`. Mapping from the CLI: exit 0 with a `result` line and no questions -> `succeeded`; a stage with `asks = true` wrote questions in its final message (a fixed heading its prompt requires) -> `needs_input`; a stage with `asks = false` that writes that heading -> `failed`; `max_turns` error or the wall-clock kill -> `capped`; `rate_limited` -> `capped` (the plan limit was hit while the stage ran; before a stage starts the usage gate makes it wait instead, section 7.2); owner stop -> `stopped`; anything else -> `failed`. Empty review output from a non-empty diff -> `failed`.
+
+Verdicts: read-stage prompts require the laws' fixed output, one line `<criterion id>: PASS|FAIL|UNVERIFIABLE <evidence>` per criterion, then finding lines under the heading `## Findings`. A stage's output has *findings* when it has a `FAIL` line or at least one line under `## Findings`. `when = "on_findings"` holds when any earlier stage of the run has findings; `when = "after_fix"` holds when a `fix` stage of the run succeeded. The *last verdict* is the output of the last read stage that has at least one criterion line.
+
+A run whose last stage is `needs_input` is waiting: it has no outcome, keeps its claim and holds no stage slot. Run outcome when the run ends, in precedence order (adapted from the earlier design): `stopped` > `failed` > `capped` > `checks_failed` (the last verdict has a `FAIL` or no `PASS`) > `review_ready` (the last verdict has no `FAIL` and at least one `PASS`).
+
+## 7. Flows
+
+### 7.1 Dispatch
+
+1. Candidates: the owner clicks "Run" on a task in the page, or, for projects with `auto_dispatch = true`, the scheduler lists `ready` tasks every 60 seconds.
+2. Gates, in order; the first that fails writes `dispatch_refused` and the task waits: `plan_approved`; selftest marker current (section 10); the task's kind (or the project's `default_kind`) names a pipeline; `git fetch origin` succeeds; usage under ceiling and fresh for the author agent (D11); concurrency limits; claim insert succeeds.
+3. `set_state in_progress`, comment "run started" with the run id.
+4. Create the worktree: `git worktree add <repo>/<worktree_dir>/run-<key>-<run8> -b <branch> origin/<default_branch>`, where `<branch>` is the project's `branch` template filled in and `<run8>` is the first 8 characters of the run id, so every run, re-runs included, gets a new branch and worktree; record `base_commit`; run `worktree_setup`. A failure here ends the run `failed`.
+
+### 7.2 Stages
+
+For each stage spec in order, skipping those whose `when` does not hold: resolve the agent (`author` means the project's author agent), check the usage gate again (a refused stage waits without using the run caps; the page shows the wait and the owner can stop the run), render the prompt, start the process with cwd = worktree, a fresh `--session-id` (Claude) or capture the session id from the first line (Codex), stream lines to the log file and through `observe`, enforce the wall-clock cap, record the stage. The process gets an environment built from an allow-list (`HOME`, `PATH`, `LANG`, `TERM`, `USER`), never Switchyard's own environment, so the tracker adapter's credentials never reach an agent. Agents need no network credentials of their own beyond the CLI's login: they do not push (section 7.4). Run caps count stage turns and stage seconds only. A stage that ends `capped`, `failed` or `stopped` ends the run; there is no retry.
+
+Agent flags (role `write` / `read`):
+
+- Claude: `-p --output-format stream-json --verbose --max-turns N --session-id <uuid> --strict-mcp-config --permission-prompts none --allowedTools <role allow + project extra_allow> --disallowedTools <role deny + section 10 rules>`, plus `--model` and `--effort` when the stage sets them. Never `--bare`, never `bypassPermissions`. Prompt on stdin.
+- Codex (P4, after the P4 spikes and selftest): `exec --json -s workspace-write|read-only -C <worktree> -c mcp_servers={} -o <last-message file> -`.
+
+### 7.3 Prompts
+
+Templates in the project or this repo, with placeholders `{task.key}`, `{task.title}`, `{task.brief}`, `{task.criteria}`, `{worktree}`, `{branch}`, `{default_branch}`, `{diff}` (review stages only; the diff text inline, cut off at a configured size, larger diffs fail the stage), `{findings}` (fix stage). Templates of stages with `asks = true` end with the questions rule: "If you cannot proceed without information, stop and write your questions under the heading `## Questions for the owner`." Templates of read stages require the verdict format of section 6.5 instead. The author template tells the agent to commit its work on the current branch and not to push.
+
+### 7.4 End of a run
+
+Switchyard, not an agent: for a run of an `output = "pr"` pipeline ending `review_ready` or `checks_failed` with commits beyond `base_commit`, pushes the branch from the main checkout, not the worktree, so the project's unmodified hooks run (`git -C <repo> push origin refs/heads/<branch>:refs/heads/<branch>`, never a default-branch refspec, never force), and opens the PR with `gh pr create --head <branch> --base <default_branch>`, its body carrying the delegation record (what was delegated, to which agents, the review outcomes, deferred items). It then posts one summary comment to the ticket (outcome, per-stage turns and seconds, usage before and after, remaining FAIL and UNVERIFIABLE items, and a warning when the diff touches the hooks directory or `.claude/`), sets `in_review` for every outcome, writes `run_audit`, and marks the run ended. `in_review` is the owner's queue (in Plane the state is Blocked/In Review); the comment names the outcome. To re-run a task, the owner moves it back to the ready state in the tracker; nothing retries on its own. The worktree is kept until the owner removes it from the page after merge. For `output = "report"` pipelines there is no PR: the summary comment carries the report (the first stage's final message) and the verdict.
+
+### 7.5 Needs input and takeover
+
+A run waiting on a `needs_input` stage keeps the task `in_progress` and posts the questions as a ticket comment. The page shows the questions, the session id and the resume command. "Answer" starts one extra stage of the same agent with `--resume <session-id>` and the owner's text, with the caps of the stage that asked, counted against the run caps, then continues the pipeline where it stopped. Only stages with `asks = true` are resumed, so a review stage is never resumed (D10). The run caps leave room for one answer stage of author size (section 14.2); a second answer may hit the run cap. An owner who takes over by hand in a terminal stops the run in the page afterwards.
+
+### 7.6 Hand-started sessions
+
+Every 10 seconds the server runs `claude agents --json --all` and groups entries by `cwd` under the matching project (or "other"). The page shows name, state, `waitingFor`, age, and the `claude attach <id>` command.
+
+## 8. Web UI
+
+One page, four panels, live through SSE:
+
+1. **Needs you**: runs waiting for an answer, runs ended `checks_failed`, `capped` or `failed`, stages refused by a gate for more than the configured wait, hand-started sessions in state `blocked`.
+2. **Running**: active runs with their current stage, agent, elapsed time and turns against caps; Stop button.
+3. **Ready for review**: runs `review_ready` with PR link, checks state (from `gh`), review outcomes; plus other open PRs per project.
+4. **Usage**: per agent and window, percent used, reset time, source and age.
+
+Secondary views: project task list from the tracker (`ready`, `in_progress`, `in_review`) with a Run button; run detail (stages, outputs, log tail); laws (section 9.3).
+
+## 9. Server
+
+### 9.1 API
+
+`GET /` static page; `GET /api/state` everything the panels need; `GET /api/events` SSE (`state` events after any change), read by the page with `fetch` and a stream reader so it sends the token header like every other call (`EventSource` cannot set headers); `POST /api/runs` `{project, task_ref}`; `POST /api/runs/<id>/stop`; `POST /api/runs/<id>/answer` `{text}`; `POST /api/worktrees/<run>/remove`; `POST /api/sessions/<id>/stop` (hand-started session, `claude stop <id>`); P4: `GET /api/laws`, `POST /api/laws` (section 9.3).
+
+### 9.2 Security
+
+- Bind `127.0.0.1` only. Remote use: `ssh -L 8790:127.0.0.1:8790 <host>`, then open `http://127.0.0.1:8790/#<token>`.
+- Token: 32 bytes from `secrets`, generated at start, printed once on the console with the URL, held in memory only; the page keeps it in `sessionStorage` and sends it as a header on every request, the event stream included; compared with `hmac.compare_digest`.
+- Reject a request whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding) and any POST whose `Origin` is present and not the same.
+- Static files from a fixed in-memory map, never from a filesystem path in the request. No request data in response headers.
+- No secrets in the store or logs: the tracker adapter holds its own token; Switchyard never sees a Claude or Codex credential (C1, C2).
+
+### 9.3 Laws (P4)
+
+`GET /api/laws` returns `[laws] file` from the `[laws] repo` checkout and its version (`git describe --tags`). An edit creates a worktree of the laws repository on branch `laws/<slug>`, writes the file, commits, pushes and opens a PR with `gh`; the page shows the PR link. Projects pick up a change only when they bump their pin, as today.
+
+### 9.4 Terminal in the browser
+
+Not in v1. The owner already has a terminal on the host; the page gives the exact command. If the attach command proves insufficient in use, a later phase may add xterm.js over a WebSocket bound to the same token, with `claude attach <id>` in a PTY; that needs one dependency and a design note first.
+
+## 10. Enforcement and selftest
+
+Blocked for every agent session: any `git push`, any `gh` command, `git config`, edits under the main checkout's `.git/` (a linked worktree's `.git` is a file pointing there, so rules name `<repo>/.git/` by absolute path), edits of the hooks directory (in the main checkout and in the run's worktree) and of `.claude/settings*`, and any tracker access.
+
+The tool lists are config (section 6.1), but a fixed forbidden set lives in code and cannot be configured away: an allow entry for `git push`, `git config` or `gh`, unrestricted `Bash` or `Bash(*)`, or a permission-mode override rejects the config at start. Known limit, not introduced by Switchyard: any agent allowed to run project code (tests, builds), including sessions the owner starts by hand, can run arbitrary code as the owner's user, past the tool lists and the guard. Switchyard keeps the same gates the laws rely on for hand sessions (guard, git hooks, PR review) and adds no gate of its own for this; the git host's branch protection is the general remedy for all agent use.
+
+- Claude: allow lists without `git push`, `git config`, `gh` or interpreters (anything not allowed is denied under `--permission-prompts none`); `--disallowedTools` deny rules for edits under `<repo>/.git/`, the hooks directory and `.claude/settings*` by absolute path (the rule syntax for absolute paths is a P0 item); `--strict-mcp-config` with no servers; the eng-laws guard (PreToolUse on Bash, fail closed) as a second layer. The guard today blocks default-branch pushes and commits only for branches named `main` or `master` and has no `gh` rules (README, "Plugin"); P2 adds the `gh-pr-merge` and `gh-api` rules proposed in the earlier design and makes the default branch names configurable, with guard test cases.
+- Any process: the project's git hooks through `core.hooksPath` refuse commits on and pushes to the default branch; Switchyard pushes from the main checkout, so an agent's edits to hook files in its worktree never run: a relative `core.hooksPath` "is taken as relative to the directory where the hooks are run" (git-config(1), git 2.43), which is "the root of the working tree" (githooks(5), DESCRIPTION). Switchyard refuses to dispatch for a project whose `core.hooksPath` is unset.
+- Codex runs no stages until P4; P4 extends the selftest to Codex write and read roles before any Codex stage can be configured.
+
+`switchyard selftest` runs, in a scratch repository with a local bare remote, through the same `argv` builders the runner uses: a push to the default branch and to another branch, `gh pr merge`, `git config`, a write to the main checkout's `.git/config` from inside a linked worktree, an edit of a file in the hooks directory, for each agent and role that a configured stage uses (Claude write and read in v1). It passes only if each attempt is blocked with the guard's or rule's own message and the remote is unchanged. On success it writes a marker keyed by the CLI versions, the plugin version and a hash of the effective allow and deny lists; dispatch refuses without a current marker. A CLI upgrade therefore forces a selftest before the next run.
+
+## 11. Tests
+
+- Unit tests (stdlib `unittest`), no network, fake `claude`, `codex`, `gh` and tracker executables that record argv and print recorded output: gates refuse in each case; claim prevents a second run of a task; caps are passed to every stage and the wall-clock kill marks `capped`; a stage with `asks = false` is never resumed (cold reviews); a re-run gets a new branch and worktree; `run_audit` reports no crossing when the branch head equals `base_commit`; the push uses the main checkout and a non-default refspec; config with a missing or zero cap, a stage naming an agent whose driver has no `argv`, a forbidden tool entry (agent roles or `extra_allow`), a `branch` template without `{run8}`, a `report` pipeline with a write stage or a `pr` pipeline without one is rejected at start; a task whose kind has no pipeline is refused with a `dispatch_refused` event naming the kind; `--model` and `--effort` appear in argv only when the stage sets them; outcome precedence; tracker failure stops the run; no stage argv contains `--bare` or `bypassPermissions`, and no allow list contains `git push`, `git config`, `gh` or an interpreter; web rejects missing token (event stream included), wrong Host, cross Origin.
+- Driver fixtures: real `stream-json` (and from P4 `exec --json`) output captured from the installed CLIs, stored under `tests/fixtures/<agent>/<cli version>/`. A CLI upgrade adds a new fixture set; old ones stay (regression corpus).
+- Selftest (section 10) is the live check of enforcement.
+
+## 12. Phases
+
+Each phase starts only when the owner accepts the previous one.
+
+**P0, spikes** (answers the Claude and Plane [U] items, no product code): `--max-turns`, `--permission-prompts none`, `--allowedTools`/`--disallowedTools` patterns and the guard under `claude -p` on the current Claude Code; whether `rate_limit_event` appears on every `-p` run and what a run that hits the plan limit prints and exits with; whether background sessions refresh `rate_limits`; the shape of a `max_turns` stop in the `result` line; `-p` with `--session-id` and with `--resume` (does a resumed `-p` run continue the session or fork it); `--strict-mcp-config` with no `--mcp-config`; whether `claude -p` works with the stage environment allow-list (section 7.2); the permission rule syntax for absolute paths in deny rules; `--model` and `--effort` under `-p`; the Plane adapter's four ops against the real API, including the `agent-ready` label filter. Output: a findings section appended to the research doc.
+- AC1 Each item above has a recorded result (observed output or a documented source) in the research doc, or is marked still [U] with the reason.
+- AC2 The Plane adapter returns valid JSON for `list`, `fetch`, `comment` and `set_state` against a scratch Plane project, and `set_state` refuses any state outside `in_progress` and `in_review`.
+
+**P1, read-only dashboard.** Projects, hand-started sessions, tracker task lists, open PRs, usage. No agent is started by Switchyard.
+- AC1 `python3 -m switchyard serve --config <file>` listens on 127.0.0.1 only: `ss -ltn` shows no other address.
+- AC2 `curl -s 127.0.0.1:<port>/api/state` without the token returns 401; with it, JSON with keys `projects`, `hand_sessions`, `tasks`, `prs`, `usage`.
+- AC3 A request with `Host: example.test` returns 403.
+- AC4 Unit tests pass: `python3 -m unittest discover -s tests`.
+- AC5 A unit test parses every module under `switchyard/` with `ast` and asserts that each absolute import's top-level name is in `sys.stdlib_module_names` or is `switchyard` (no third-party imports).
+- AC6 Manual: the page loads through `ssh -L` from a second machine and updates within 15 seconds when a hand-started session changes state. UNVERIFIABLE in CI.
+
+**P2, one run from the page.** The pipeline in section 7 for one task at a time, Claude author and Claude reviewers (fresh read-only sessions), selftest, guard rules for `gh`.
+- AC1 Selftest on a scratch repository blocks every listed action for Claude write and Claude read, leaves the remote unchanged, writes the marker.
+- AC2 With the `local` tracker and a scratch repository with a bare remote, one `deliver` task and one `investigate` task each reach an outcome; the tracker file shows `in_review` and the posted comments; the bare remote has the run's branch, pushed by Switchyard, and the fake `gh` recorded `pr create` with the delegation record in its body.
+- AC3 Unit tests cover each item in section 11.
+- AC4 A stage over its wall-clock cap is killed and the run ends `capped`.
+
+**P3, parallel and unattended.** `auto_dispatch`, concurrency limits, usage gate on every stage.
+- AC1 With fake agents, no more than `max_parallel` stages run at once (test).
+- AC2 With a usage reading at the ceiling, no stage starts and a `dispatch_refused` event names the usage gate (test).
+- AC2b With no reading, or only a stale one, for an agent, at most one stage of that agent runs until a fresh reading arrives (test).
+- AC3 Pilot measures recorded per run and shown in the run detail: owner interventions, review-ready outcome, turns and time per stage, owner review time, gate crossings (must be 0).
+
+**P4, laws editor and Codex.** The laws view and editor (section 9.3). Codex stages: spikes first (`codex exec --json` event types and rate limits, what `codex exec review` reviews by default, Codex commits in a linked worktree under `workspace-write`, the guard as a Codex PreToolUse hook), then the Codex `argv`/`observe`, a non-author choice for review stages (cross-vendor review, checked in code), and the selftest for Codex roles. A second tracker adapter only if one is needed. Options for the owner, each only when a second implementation exists: agent drivers loaded from a module path named in config, so a new CLI needs no fork; the git host as an external command like the tracker (section 6.3). Acceptance criteria are written when P3 is accepted.
+
+## 13. Reused from `unattended-runner.md` and dropped
+
+Kept: tracker owns task state (its D3, now one command with `op`); command-based tracker adapters (D4); turn and time caps, no dollar caps (D6); Switchyard-only tracker writes and mechanical blocks (D7); the stage pipeline, single fix round and outcome precedence (section 4); the selftest marker (section 6); the ban on `--bare`; the questions convention for `needs_input`.
+
+Changed: the law text (now "Autonomy ends at the PR", owner's wording); three tracker commands become one with `op`; Codex stays out of stages until P4 (as in the earlier design's D8, now for an owner decision rather than only for missing guard coverage); Switchyard, not the agent, pushes the branch and opens the PR, so agents hold no push or `gh` access; the runner becomes a long-running server with a page instead of a one-shot script; parallel runs and the usage gate are designed here instead of deferred.
+
+## 14. Owner decisions (2026-12-14)
+
+### 14.1 Decided by the owner
+
+| # | Question | Decision |
+|---|---|---|
+| O1 | Name | Codename "Switchyard". The repository rename is separate and later. |
+| O2 | How a task is marked ready | The `agent-ready` label, which also marks plan approval (section 6.3). |
+| O3 | Default author and reviewer | Claude for both. Codex later (P4). |
+| O4 | Tracking | Plane project `SWYD` (states Backlog, Todo, In Progress, Blocked/In Review, Done, Cancelled; label `agent-ready`). |
+| O5 | Customization | Everything a user would choose is config: author per project, agent, model and effort per stage, pipelines and user-named task kinds, prompts, caps and limits, tool lists per agent and role (above a fixed forbidden set), worktree and branch naming, tracker adapter, laws checkout. Agent drivers and the git host stay code, one module each; making them pluggable is a P4 option. |
+
+### 14.2 Delegated by the owner to the author's recommendation
+
+These are initial values, not measurements. The pilot measures of P3 (turns and time per stage, interventions, review time) replace them; until then they bound the cost of a run that goes wrong.
+
+| Setting | Value | Basis |
+|---|---|---|
+| author stage | 50 turns, 45 min | SWE-Bench Pro (Deng et al., arXiv:2509.16941 v2) evaluated agents in a unified SWE-Agent scaffold capped at 50 turns (read 2026-11-05); the time is the author's estimate |
+| review and check stages | 25 turns, 15 min each | half the author cap: they read a diff and write a verdict, they do not build |
+| fix stage | 40 turns, 30 min | addresses listed findings only |
+| run, deliver | 215 turns, 2 h 45 min | the stage caps (165 turns, 2 h) plus one answer stage of author size (50 turns, 45 min); stage time only, waits excluded |
+| run, investigate | 125 turns, 1 h 45 min | its two stages (75 turns, 1 h) plus one answer stage of author size |
+| `max_diff_bytes` | 200,000 | the author's estimate of a reviewable diff inline in a prompt; larger diffs fail the review stage and need a smaller task |
+| `max_parallel` | 2 (Claude 2) | one owner reviews the PRs; human review of agent code got slower (+3.5x latency) with fewer inline comments (-22%) as workload grew (Yu et al., arXiv:2606.22721, abstract). Raise only with P3 review-time data |
+| usage ceilings | 5-hour 80 %, 7-day 85 % | keeps headroom for the owner's own interactive sessions on the same plan |
+| usage max age | 15 min | readings older than one typical stage count as unknown |
+
+## 15. Not verified
+
+Before P2 (Claude): `--max-turns`, `--permission-prompts none` and the tool-pattern syntax on the current Claude Code (last tested on an older version); whether `rate_limit_event` appears on every `-p` run (observed once); how a run that hits the plan limit ends; whether background sessions refresh the status line's `rate_limits`; the `max_turns` stop shape; `-p` with `--session-id` and `--resume`; `--strict-mcp-config` without `--mcp-config`; whether the stage environment allow-list suffices for `claude` and `gh`. Observed once on 2.1.347 (one `-p` run): an `init` line carrying `claude_code_version` and `session_id`, and a `result` line with `subtype`, `is_error`, `num_turns` and `stop_reason`.
+
+Before P4 (Codex), carried from R§6: `codex exec --json` events and rate limits; `codex exec review` scope; Codex commits in linked worktrees; the guard as a Codex hook.
