@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Law text only; no hook or agent behavior change.
+
+- Delegation law: replace "No unattended loops" with "Autonomy ends at the PR". Unattended and parallel agents (including automatic review loops) are allowed; a writing agent works under "Same enforcement, or less access", in its own worktree and branch, and its only code output is a PR. Unattended output still passes cold review before In Review. The human gate is approval of the PR and of Done, not presence. Unattended loops need a hard cap and a log.
+
 ## 0.1.5
 
 - Delegation law: add "Choose the delegate" (Claude or Codex, with a default split; a Claude subagent brief states `[claude: <reason>]` when Codex is installed).
