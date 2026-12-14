@@ -122,7 +122,7 @@ Work handed to another agent (another vendor's coding agent, a subagent, a backg
 - **Brief it checkably.** The delegate gets the objective, constraints, checkable acceptance criteria, and the absolute worktree path.
 - **Delegated reviewers.** A delegate acting as a cold reviewer gets only the diff and the criteria where its tool allows (see Cold Review). A reviewer that reads the repository itself is cold on a best-effort basis, as with `/code-review`. The cost ceiling applies to delegated reviews: one reviewer per review, no fan-out.
 - **Delegated output is untrusted until verified.** It passes the same cold review and the project's CI as direct work. Do not report it as done before that.
-- **No unattended loops.** No automatic review loops between agents (for example a stop-time gate that re-invokes another agent) unless a human is watching.
+- **Autonomy ends at the PR.** Agents may run unattended and in parallel, including automatic review loops between agents (each review still has one reviewer). An agent that writes does so only as "Same enforcement, or less access" allows, in its own worktree on its own branch, and its only code output is a PR. Read-only agents (reviewers, investigators) report to the ticket or the PR. Unattended output passes the same cold reviews before In Review; an agent's review of its own work does not count. Agents never commit to, push to, or merge into the default branch, and never move a ticket to Done; only the user does. Every unattended loop has a hard cap (iterations, budget, or wall-clock time) and logs what it did.
 - **Record it.** The PR states which parts were delegated, to which agent, and that the output was verified.
 
 ---
