@@ -17,6 +17,8 @@ let last = null;                   // last state received
 let clockOffset = 0;               // server time minus local time, seconds
 let filter = sessionStorage.getItem(FILTER_KEY) || "";
 let drawerLoad = null;             // reloads what the drawer shows
+let drawerSeq = 0;                 // only the latest load may fill the drawer
+const openFolds = new Set();       // folds the owner opened, kept open across re-renders
 
 // --- helpers -------------------------------------------------------------------------------------------
 
@@ -55,6 +57,13 @@ function row(lampNode, main, side, cls) {
 }
 
 const empty = text => el("div", {class: "empty"}, text);
+
+// A folded list that always shows its count. `key` names it across re-renders.
+function fold(key, summary, rows) {
+  const d = el("details", {open: openFolds.has(key)}, el("summary", null, summary), rows);
+  d.addEventListener("toggle", () => { if (d.open) openFolds.add(key); else openFolds.delete(key); });
+  return d;
+}
 const show = project => !filter || project === filter;
 
 async function api(path) {
@@ -68,8 +77,8 @@ async function api(path) {
 
 const live = s => s.status != null;
 const needsYou = s => live(s) && (s.state === "blocked" || s.status === "waiting");
-const notRunningBlocked = s => !live(s) && s.state === "blocked";
 const ended = s => !live(s) && ENDED.has(s.state);
+const notRunning = s => !live(s) && !ENDED.has(s.state);   // its last state says blocked or working, but no process
 
 function sessionLamp(s) {
   if (!live(s)) return lamp("stale", "not running");
@@ -109,23 +118,23 @@ function sessionsShown(st) { return st.hand_sessions.filter(s => show(s.project 
 function renderNeeds(st) {
   const sessions = sessionsShown(st);
   const needs = sessions.filter(needsYou);
-  const stale = sessions.filter(notRunningBlocked);
+  const stale = sessions.filter(notRunning);
   document.getElementById("n-needs").textContent = needs.length;
   document.getElementById("needs").replaceChildren(
     ...(needs.length ? needs.map(sessionRow) : [empty("Nothing is waiting for you.")]),
-    ...(stale.length ? [el("details", null, el("summary", null, stale.length + " blocked, not running"),
-                           stale.map(sessionRow))] : []));
+    ...(stale.length ? [fold("not-running", stale.length + " not running", stale.map(sessionRow))] : []));
 }
 
 function renderSessions(st) {
-  const sessions = sessionsShown(st).filter(s => !needsYou(s) && !notRunningBlocked(s));
-  const active = sessions.filter(s => !ended(s));
-  const done = sessions.filter(ended);
+  const sessions = sessionsShown(st);
+  const active = sessions.filter(s => live(s) && !needsYou(s));
   active.sort((a, b) => b.started_at - a.started_at);
+  const endedByProject = [...st.projects.map(p => p.id), OTHER].map(id => [id, sessions.filter(s => ended(s) && (s.project || OTHER) === id)])
+    .filter(([, list]) => list.length)
+    .map(([id, list]) => fold("ended:" + id, `${list.length} ended in ${id}`, list.map(sessionRow)));
   document.getElementById("n-sessions").textContent = active.length;
   document.getElementById("sessions").replaceChildren(
-    ...(active.length ? active.map(sessionRow) : [empty("No running sessions.")]),
-    ...(done.length ? [el("details", null, el("summary", null, done.length + " done or stopped"), done.map(sessionRow))] : []));
+    ...(active.length ? active.map(sessionRow) : [empty("No running sessions.")]), ...endedByProject);
 }
 
 const CHECK_LAMP = {passing: ["green", "checks passing"], failing: ["red", "checks failing"],
@@ -220,7 +229,7 @@ function renderTrack(st) {
   document.getElementById("signals").replaceChildren(
     signal(sessions.some(needsYou) ? "red" : "", sessions.filter(needsYou).length, "needs you"),
     signal("green", sessions.filter(s => s.status === "busy").length, "busy"),
-    signal("stale", sessions.filter(s => !live(s) && !ended(s)).length, "not running"));
+    signal("stale", sessions.filter(notRunning).length, "not running"));
 }
 
 function render() {
@@ -244,18 +253,22 @@ function openDrawer(title, load) {
 }
 
 async function reloadDrawer() {
+  const seq = ++drawerSeq;
   const body = document.getElementById("drawer-body");
   body.replaceChildren(empty("Loading."));
+  let nodes;
   try {
-    body.replaceChildren(...[await drawerLoad()].flat());
+    nodes = [await drawerLoad()].flat();
   } catch (err) {
-    body.replaceChildren(el("div", {class: "bad"}, err.message));
+    nodes = [el("div", {class: "bad"}, err.message)];
   }
+  if (seq === drawerSeq) body.replaceChildren(...nodes);   // a newer load or a close makes this one stale
 }
 
 function closeDrawer() {
   document.getElementById("drawer").hidden = true;
   drawerLoad = null;
+  drawerSeq++;
 }
 
 function openTask(projectId, t) {
@@ -275,7 +288,7 @@ function openLogs(s) {
   openDrawer("Logs: " + (s.name || s.id), async () => {
     const logs = await api(`/api/sessions/${encodeURIComponent(s.id)}/logs`);
     const pre = el("pre", {class: "log"}, logs.text || "No output.");
-    requestAnimationFrame(() => { const body = document.getElementById("drawer-body"); body.scrollTop = body.scrollHeight; });
+    requestAnimationFrame(() => { if (pre.isConnected) pre.parentNode.scrollTop = pre.parentNode.scrollHeight; });
     return pre;
   });
 }

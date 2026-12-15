@@ -384,7 +384,7 @@ A run waiting on a `needs_input` stage keeps the task `in_progress` and posts th
 
 Every 10 seconds the server runs `claude agents --json --all` and groups entries by `cwd` under the matching project (the longest `repo` that contains it, so worktrees count; otherwise "other"). The page shows name, kind, state, status and `waitingFor` when present, age, and the `claude attach <id>` command for background sessions; interactive sessions have no id (R§7.3).
 
-A session is live when its entry has `status`: Claude Code gives `status` and `waitingFor` only while the process exists (R§7.3). An entry without `status` keeps the last `state` its session wrote, so a `blocked` entry whose process is gone is not waiting for anyone; it is counted as "blocked, not running", never as needing the owner. For a live background session the page shows the tail of `claude logs <id>` with terminal escapes removed (`CSI`, `OSC`, other `ESC` sequences, and text a carriage return overwrote); `claude logs` reads from the background-session daemon, so it fails for a session whose process is gone, and the page shows that error.
+A session is live when its entry has `status`: Claude Code gives `status` and `waitingFor` only while the process exists (R§7.3). An entry without `status` keeps the last `state` its session wrote, so a `blocked` or `working` entry whose process is gone is not waiting for anyone and not working; it is counted as "not running", never as needing the owner. For a live background session the page shows the tail of `claude logs <id>` with terminal escapes removed (`CSI`, `OSC`, other `ESC` sequences, and text a carriage return overwrote); `claude logs` reads from the background-session daemon, so it fails for a session whose process is gone, and the page shows that error.
 
 ## 8. Web UI
 
@@ -400,7 +400,7 @@ Secondary views: project task list from the tracker (`ready`, `in_progress`, `in
 Layout rules (SWYD-8), so the page reads at a glance:
 
 - At 1440x900 and wider the page does not scroll: a header holds the project filter, one usage meter per agent and window (fill to `used_pct`, a tick at the ceiling, red when at or over it, dimmed when older than `max_age_s`), a track of counts (ready, in progress, in review, open PRs with the failing count) and signal counts (needs you, busy, not running). Below it the panels are columns that scroll inside. Narrower screens stack the columns and scroll the page.
-- Nothing is hidden without a count: sessions that ended (`done`, `stopped`, `failed`, not live) and blocked sessions that are not running fold into a line that gives their number and opens the list.
+- Nothing is hidden without a count: sessions that are not live fold into a line that gives their number and opens the list: those that ended (`done`, `stopped`, `failed`) one line per project under Sessions, the rest ("not running") one line under Needs you, the same count as the header's "not running".
 - The project filter applies to every panel and to the track; usage is per agent, so it ignores the filter.
 - A task title opens a drawer with the task's brief and acceptance criteria, fetched when opened (`fetch`, section 6.3); its key links to the tracker when the adapter gives a URL. A live background session has a Logs button that opens its log tail in the same drawer.
 - Each item is one line: a lamp (red needs you, green busy or checks passing, amber checks running, grey idle, hollow not running), the key or name, the title, then the facts on the right.
