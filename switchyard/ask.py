@@ -6,6 +6,7 @@ lets the MCP tools run without a prompt; the MCP server inherits this process's 
 read from stdin, so question text is never parsed as a flag. Never --bare: it authenticates with an API key
 only (`claude --help`), and Switchyard runs on the owner's subscription (C1).
 """
+import collections
 import json
 import os
 import signal
@@ -76,37 +77,62 @@ class Asker:
             self.system_prompt = f.read()
         self.lock = threading.Lock()
 
-    def run(self, text, conversation):
-        os.makedirs(self.cwd, mode=0o700, exist_ok=True)
+    def run(self, text, conversation, cancel=None):
+        """Page events of one Ask. Setting `cancel` (the page went away) kills claude at once, even while
+        it is in a tool call and writes nothing."""
         argv = build_argv(self.claude_command, self.config, self.system_prompt, conversation)
         try:
+            os.makedirs(self.cwd, mode=0o700, exist_ok=True)
             proc = subprocess.Popen(argv, cwd=self.cwd, env=child_env(self.url, self.token), stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         except OSError as err:
             yield {"type": "done", "conversation": conversation, "error": f"cannot start claude: {err}"}
             return
         timed_out = threading.Event()
+        cancel = cancel or threading.Event()
+        finished = threading.Event()
 
         def kill():
-            timed_out.set()
-            os.killpg(proc.pid, signal.SIGKILL)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:       # it ended on its own just now
+                pass
 
-        timer = threading.Timer(self.config.seconds, kill)
-        stderr_tail = []
-        drain = threading.Thread(target=lambda: stderr_tail.extend(proc.stderr.read().decode("utf-8", "replace")[-500:].splitlines()),
-                                 daemon=True)
+        def on_timeout():
+            timed_out.set()
+            kill()
+
+        def on_cancel():
+            while not finished.is_set():
+                if cancel.wait(0.25):
+                    kill()
+                    return
+
+        timer = threading.Timer(self.config.seconds, on_timeout)
+        threading.Thread(target=on_cancel, daemon=True).start()
+        stderr_tail = collections.deque(maxlen=20)      # last lines only, however much claude writes
+
+        def drain_stderr():
+            for raw in proc.stderr:
+                stderr_tail.append(raw.decode("utf-8", "replace").rstrip()[:300])
+
+        drain = threading.Thread(target=drain_stderr, daemon=True)
         ended = False
         try:
             timer.start()
             drain.start()
-            proc.stdin.write(text.encode())
-            proc.stdin.close()
+            try:
+                proc.stdin.write(text.encode())
+                proc.stdin.close()
+            except BrokenPipeError:              # claude exited at start; its exit status is reported below
+                pass
             for raw in proc.stdout:
                 for event in events(raw.decode("utf-8", "replace")):
                     ended = ended or event["type"] == "done"
                     yield event
         finally:
             timer.cancel()
+            finished.set()
             if proc.poll() is None:              # the page went away, or the generator was closed early
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -118,5 +144,5 @@ class Asker:
             proc.stderr.close()
         if not ended:
             reason = (f"no answer within {self.config.seconds} s" if timed_out.is_set()
-                      else f"claude exited {proc.returncode}: {' '.join(stderr_tail[-3:])}")
+                      else f"claude exited {proc.returncode}: {' '.join(list(stderr_tail)[-3:])}")
             yield {"type": "done", "conversation": conversation, "error": reason}

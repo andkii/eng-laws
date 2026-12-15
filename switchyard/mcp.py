@@ -173,6 +173,8 @@ def handle(msg):
     if "id" not in msg:
         return None
     method, params = msg["method"], msg.get("params") or {}
+    if not isinstance(params, dict) or (method == "tools/call" and not isinstance(params.get("arguments") or {}, dict)):
+        return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": "params and arguments must be objects"}}
     if method == "initialize":
         result = {"protocolVersion": params.get("protocolVersion"), "capabilities": {"tools": {}},
                   "serverInfo": SERVER_INFO}
@@ -200,7 +202,12 @@ def main(stdin=sys.stdin, stdout=sys.stdout):
         except ValueError:
             out = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
         else:
-            out = handle(msg)
+            try:
+                out = handle(msg)
+            except Exception as err:         # one bad message must not end the session's only tool server
+                print(f"switchyard mcp: {type(err).__name__}: {err}", file=sys.stderr)
+                out = {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None,
+                       "error": {"code": -32603, "message": f"internal error: {type(err).__name__}"}}
         if out is not None:
             stdout.write(json.dumps(out) + "\n")
             stdout.flush()

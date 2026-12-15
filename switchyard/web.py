@@ -8,6 +8,9 @@ import hmac
 import json
 import os
 import secrets
+import select
+import socket
+import threading
 import time
 import urllib.parse
 import uuid
@@ -73,10 +76,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.host_ok():
             return self.send_error(403, "Host not allowed")
-        if self.path.split("?", 1)[0] != "/api/ask":
-            return self.send_error(404)
         if not self.token_ok():
             return self.send_error(401, "Missing or wrong token")
+        if self.path.split("?", 1)[0] != "/api/ask":
+            return self.send_error(404)
         if not self.origin_ok():
             return self.send_json(403, {"error": "Origin not allowed"})
         return self.ask()
@@ -129,7 +132,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_fixed_headers("application/x-ndjson")
             self.end_headers()
-            stream = asker.run(text, conversation)
+            cancel = threading.Event()
+            threading.Thread(target=self.watch_disconnect, args=(cancel,), daemon=True).start()
+            stream = asker.run(text, conversation, cancel)
             try:
                 for event in stream:
                     self.wfile.write(json.dumps(event).encode() + b"\n")
@@ -140,8 +145,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.log_message("ask closed by the client; claude stopped")
             finally:
                 stream.close()
+                cancel.set()
         finally:
             asker.lock.release()
+
+    def watch_disconnect(self, cancel):
+        """Set `cancel` when the client closes the connection: the page aborts its fetch when the drawer closes or
+        a new question replaces the running one, and claude must stop then, not at its next write."""
+        while not cancel.is_set():
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0.25)
+                if readable and self.connection.recv(1, socket.MSG_PEEK) == b"":
+                    self.log_message("ask closed by the client; stopping claude")
+                    cancel.set()
+            except OSError:
+                cancel.set()
 
     def do_GET(self):
         if not self.host_ok():

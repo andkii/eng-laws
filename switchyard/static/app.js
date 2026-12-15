@@ -299,6 +299,7 @@ function askForm(onAsk) {
 }
 
 async function ask(text, followUp) {
+  const stopped = askAbort !== null;     // this question replaces one still running
   const drawer = document.getElementById("drawer");
   const body = document.getElementById("drawer-body");
   if (!followUp || drawer.hidden || !body.querySelector(".ask-log")) {
@@ -318,9 +319,15 @@ async function ask(text, followUp) {
   const follow = body.querySelector(".follow input");
   follow.disabled = true;                // one question at a time; the next one needs this one's conversation id
   try {
-    const res = await fetch("/api/ask", {method: "POST", cache: "no-store", signal: abort.signal,
+    const request = () => fetch("/api/ask", {method: "POST", cache: "no-store", signal: abort.signal,
       headers: {[TOKEN_HEADER]: token, "Content-Type": "application/json"},
       body: JSON.stringify({text, conversation: followUp ? askConversation : null})});
+    let res = await request();
+    // A question this page just stopped holds the server's slot until the server sees the disconnect (< 1 s).
+    for (let i = 0; res.status === 409 && stopped && i < 8; i++) {
+      await new Promise(r => setTimeout(r, 250));
+      res = await request();
+    }
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || "HTTP " + res.status);
