@@ -44,6 +44,14 @@ class Config(unittest.TestCase):
         self.assertIsNone(cfg.usage.claude_snapshot)
         self.assertEqual(cfg.trackers["plane"], ("python3", "adapter.py"))
         self.assertEqual((cfg.projects[0].id, cfg.projects[0].author), ("ex", "claude"))
+        self.assertEqual(cfg.server.state_dir, os.path.expanduser("~/.local/state/switchyard"))
+        self.assertEqual(cfg.ask, config.AskConfig(model="sonnet", max_turns=15, seconds=180))
+
+    def test_ask_and_state_dir(self):
+        raw = self.changed(lambda r: r.update(ask={"model": "haiku", "seconds": 60}, server={"state_dir": "~/sy"}))
+        cfg = config.parse(raw)
+        self.assertEqual(cfg.ask, config.AskConfig(model="haiku", max_turns=15, seconds=60))
+        self.assertEqual(cfg.server.state_dir, os.path.expanduser("~/sy"))
 
     def test_design_example_parses(self):
         with open(DESIGN) as f:
@@ -68,6 +76,11 @@ class Config(unittest.TestCase):
             "ceiling_pct.seven_day": lambda r: r["usage"]["ceiling_pct"].update(seven_day=101),
             "max_age_s must be positive": lambda r: r["usage"].update(max_age_s=0),
             r"\[server\].port": lambda r: r.update(server={"port": True}),
+            r"\[server\].state_dir": lambda r: r.update(server={"state_dir": ""}),
+            r"\[ask\]: unknown key": lambda r: r.update(ask={"turns": 3}),
+            r"\[ask\].max_turns must be a positive integer": lambda r: r.update(ask={"max_turns": 0}),
+            r"\[ask\].seconds must be a positive integer": lambda r: r.update(ask={"seconds": True}),
+            r"\[ask\].model": lambda r: r.update(ask={"model": ""}),
             "unknown agent": lambda r: r["agents"].update(gemini={"command": "g"}),
             r"\[agents.claude\]: missing command": lambda r: r["agents"]["claude"].pop("command"),
             "at least one agent": lambda r: r.update(agents={}),

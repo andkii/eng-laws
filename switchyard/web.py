@@ -1,8 +1,8 @@
 """HTTP server: static page, JSON state, server-sent events. Design: docs/designs/switchyard.md section 9.
 
 Binds 127.0.0.1 only. Every /api/ request needs the token header; every request needs a Host of
-127.0.0.1:<port> or localhost:<port>. P1 has no POST endpoint, so the Origin rule of section 9.2 has no
-request to apply to yet. Every response is logged by http.server (send_response calls log_request).
+127.0.0.1:<port> or localhost:<port>; a POST whose Origin is present must be this server's own (section 9.2).
+Every response is logged by http.server (send_response calls log_request).
 """
 import hmac
 import json
@@ -10,10 +10,12 @@ import os
 import secrets
 import time
 import urllib.parse
+import uuid
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import tracker
+from .ask import Asker
 from .drivers import claude
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -23,6 +25,8 @@ STATIC_ROUTES = {"/": ("index.html", "text/html; charset=utf-8"),
                  "/app.css": ("app.css", "text/css; charset=utf-8")}
 TOKEN_HEADER = "X-Switchyard-Token"
 KEEPALIVE_S = 15
+MAX_BODY = 16384
+MAX_QUESTION = 4000
 
 
 def load_static():
@@ -60,6 +64,84 @@ class Handler(BaseHTTPRequestHandler):
     def token_ok(self):
         given = self.headers.get(TOKEN_HEADER, "")
         return hmac.compare_digest(given.encode(), self.server.token.encode())
+
+    def origin_ok(self):
+        port = self.server.server_address[1]
+        origin = self.headers.get("Origin")
+        return origin is None or origin in (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
+
+    def do_POST(self):
+        if not self.host_ok():
+            return self.send_error(403, "Host not allowed")
+        if self.path.split("?", 1)[0] != "/api/ask":
+            return self.send_error(404)
+        if not self.token_ok():
+            return self.send_error(401, "Missing or wrong token")
+        if not self.origin_ok():
+            return self.send_json(403, {"error": "Origin not allowed"})
+        return self.ask()
+
+    def read_json_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return None, (411, "Content-Length required")
+        if not 0 < length <= MAX_BODY:
+            return None, (413, f"body must be 1 to {MAX_BODY} bytes")
+        try:
+            return json.loads(self.rfile.read(length)), None
+        except ValueError:
+            return None, (400, "body is not JSON")
+
+    def usage_refusal(self):
+        """Why the usage gate refuses a Claude session now, or None. Readings older than max_age_s count as unknown (D11)."""
+        usage = self.server.collector.config.usage
+        _, state = self.server.collector.state()
+        for r in state["usage"]:
+            if (r["agent"] == "claude" and time.time() - r["observed_at"] <= usage.max_age_s
+                    and r["used_pct"] >= usage.ceiling_pct[r["window"]]):
+                return f"claude {r['window']} usage {r['used_pct']:g}% is at or over the ceiling {usage.ceiling_pct[r['window']]:g}%"
+        return None
+
+    def ask(self):
+        """POST /api/ask {text, conversation}: streams the Ask's page events as JSON lines (section 9.5)."""
+        asker = self.server.asker
+        if asker is None:
+            return self.send_json(404, {"error": "no claude agent in the config"})
+        body, problem = self.read_json_body()
+        if problem:
+            return self.send_json(problem[0], {"error": problem[1]})
+        text, conversation = (body.get("text"), body.get("conversation")) if isinstance(body, dict) else (None, None)
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_QUESTION:
+            return self.send_json(400, {"error": f"text must be 1 to {MAX_QUESTION} characters"})
+        if conversation is not None:
+            try:
+                conversation = str(uuid.UUID(conversation))
+            except (TypeError, ValueError, AttributeError):
+                return self.send_json(400, {"error": "conversation must be null or a session id"})
+        refusal = self.usage_refusal()
+        if refusal:
+            self.log_message("ask refused: %s", refusal)
+            return self.send_json(429, {"error": refusal})
+        if not asker.lock.acquire(blocking=False):
+            return self.send_json(409, {"error": "another question is being answered"})
+        try:
+            self.send_response(200)
+            self.send_fixed_headers("application/x-ndjson")
+            self.end_headers()
+            stream = asker.run(text, conversation)
+            try:
+                for event in stream:
+                    self.wfile.write(json.dumps(event).encode() + b"\n")
+                    self.wfile.flush()
+                    if event["type"] == "done" and event["error"]:
+                        self.log_message("ask: %s", event["error"])
+            except (BrokenPipeError, ConnectionResetError):
+                self.log_message("ask closed by the client; claude stopped")
+            finally:
+                stream.close()
+        finally:
+            asker.lock.release()
 
     def do_GET(self):
         if not self.host_ok():
@@ -140,6 +222,10 @@ class Server(ThreadingHTTPServer):
         self.collector = collector
         self.token = token or secrets.token_urlsafe(32)
         self.static = load_static()
+        config = collector.config
+        self.asker = (Asker(config.agents["claude"].command, config.ask, config.server.state_dir,
+                                    f"http://127.0.0.1:{self.server_address[1]}", self.token)
+                      if "claude" in config.agents else None)
 
 
 def serve(config, collector):

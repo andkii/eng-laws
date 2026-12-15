@@ -116,6 +116,15 @@ details > summary { color: var(--muted); cursor: pointer; padding: .15rem 0; }
 .drawer-body .brief { white-space: pre-wrap; margin: 0; max-width: 72ch; }
 .drawer-body ol { margin: 0; padding-left: 1.4rem; max-width: 72ch; }
 .drawer-body li { margin: .15rem 0; }
+.ask input { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 3px;
+  padding: .1rem .4rem; width: 11rem; max-width: 100%; }
+.ask input:focus { outline: 2px solid var(--rail); outline-offset: -1px; }
+.ask.follow { margin-top: .6rem; }
+.ask.follow input { width: 100%; }
+.ask-log .q { font-weight: 600; margin-top: .7rem; }
+.ask-log .q:first-child { margin-top: 0; }
+.ask-log .tools { color: var(--muted); font-size: 12px; }
+.ask-log .a { white-space: pre-wrap; max-width: 72ch; margin-top: .2rem; }
 .drawer-body pre.log { font: 12px/1.35 ui-monospace, monospace; white-space: pre-wrap; margin: 0; }
 @media (prefers-reduced-motion: no-preference) {
   .drawer:not([hidden]) { animation: slide .14s ease-out; }

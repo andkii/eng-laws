@@ -18,7 +18,9 @@ SECTIONS = {
     "projects": None,        # array of tables, PROJECT_KEYS
     "pipelines": None,       # P2
     "laws": {"repo", "file"},                                                            # P4
+    "ask": {"model", "max_turns", "seconds"},
 }
+ASK_DEFAULTS = {"model": "sonnet", "max_turns": 15, "seconds": 180}    # section 6.1
 AGENT_KEYS = {"command", "roles", "guard_plugin", "plugins"}
 TRACKER_KEYS = {"command"}
 PROJECT_KEYS = {"id", "repo", "default_branch", "tracker", "tracker_project", "author", "worktree_setup",
@@ -33,6 +35,14 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class ServerConfig:
     port: int
+    state_dir: str                 # absolute; the Ask box runs in <state_dir>/ask
+
+
+@dataclass(frozen=True)
+class AskConfig:                   # the Ask box, section 9.5
+    model: str
+    max_turns: int
+    seconds: int
 
 
 @dataclass(frozen=True)
@@ -49,6 +59,7 @@ class Config:
     agents: dict[str, AgentConfig]
     trackers: dict[str, tuple[str, ...]]
     projects: tuple[Project, ...]
+    ask: AskConfig
 
 
 def check_keys(where, table, allowed):
@@ -73,7 +84,21 @@ def parse_server(raw):
     port = raw.get("port", 8790)
     if not isinstance(port, int) or isinstance(port, bool) or not 0 <= port <= 65535:
         raise ConfigError("[server].port must be an integer from 0 to 65535")
-    return ServerConfig(port=port)
+    state_dir = raw.get("state_dir", "~/.local/state/switchyard")
+    if not isinstance(state_dir, str) or not state_dir:
+        raise ConfigError("[server].state_dir must be a non-empty string")
+    return ServerConfig(port=port, state_dir=os.path.abspath(os.path.expanduser(state_dir)))
+
+
+def parse_ask(raw):
+    check_keys("[ask]", raw, SECTIONS["ask"])
+    values = dict(ASK_DEFAULTS, **raw)
+    if not isinstance(values["model"], str) or not values["model"]:
+        raise ConfigError("[ask].model must be a non-empty string")
+    for key in ("max_turns", "seconds"):
+        if not isinstance(values[key], int) or isinstance(values[key], bool) or values[key] <= 0:
+            raise ConfigError(f"[ask].{key} must be a positive integer")
+    return AskConfig(**values)
 
 
 def parse_usage(raw):
@@ -154,7 +179,8 @@ def parse(raw):
     agents = parse_agents(raw.get("agents"))
     trackers = parse_trackers(raw.get("trackers", {}))
     return Config(server=parse_server(raw.get("server", {})), usage=parse_usage(raw.get("usage", {})),
-                  agents=agents, trackers=trackers, projects=parse_projects(raw.get("projects"), agents, trackers))
+                  agents=agents, trackers=trackers, projects=parse_projects(raw.get("projects"), agents, trackers),
+                  ask=parse_ask(raw.get("ask", {})))
 
 
 def load(path):
