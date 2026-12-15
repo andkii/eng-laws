@@ -1,8 +1,0 @@
-[
-  {"id": "a1b2c3d4", "cwd": "/work/example", "kind": "background", "startedAt": 1765700000000,
-   "sessionId": "11111111-1111-4111-8111-111111111111", "name": "fix flaky test", "state": "blocked"},
-  {"id": "e5f6a7b8", "cwd": "/work/example/.claude/worktrees/feat-x", "kind": "background", "startedAt": 1765690000000,
-   "sessionId": "22222222-2222-4222-8222-222222222222", "name": "feature x", "state": "done"},
-  {"cwd": "/work/other", "kind": "interactive", "startedAt": 1765710000000,
-   "sessionId": "33333333-3333-4333-8333-333333333333", "name": "notes", "pid": 4242, "status": "busy"}
-]
