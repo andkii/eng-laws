@@ -98,6 +98,31 @@ Not verified: whether the guard in this repository can be registered as a Codex 
 
 `version` in `.claude-plugin/plugin.json` is the pin: installed repos stay on it until it changes. Every change that alters hook or agent behavior bumps `version` and gets a `CHANGELOG.md` entry. Add the marketplace at a tag (`#v0.1.0`) so adopters move only when they choose to.
 
+## Switchyard
+
+Switchyard (`switchyard/`) is a local dashboard and, from P2, orchestrator for Claude Code and Codex sessions that work on tracker tasks. It uses the standard library only and runs on subscriptions; it never reads, stores or relays a Claude or Codex login. Design: `docs/designs/switchyard.md`; evidence: `docs/research/agent-orchestrators.md`.
+
+**Shipped (P0 to P1.6).** One page, read only: sessions, tracker tasks, open PRs and usage against the ceilings, with a project filter, a task drawer and session log tails. An Ask box answers questions about that state, and `python3 -m switchyard mcp` gives any MCP client the same read tools. Switchyard does not start agents yet: runs from the page come in P2, and install as a command and user service in P1.7.
+
+**Run** from a checkout of this repository:
+
+```bash
+python3 -m switchyard serve --config ~/switchyard.toml
+```
+
+- The configuration format, with an example, is in design section 6.1. The Plane adapter (`adapters/plane.py`) reads `PLANE_API_KEY`, `PLANE_BASE_URL` and `PLANE_WORKSPACE_SLUG` from its environment.
+- `serve` binds `127.0.0.1` only and prints `open: http://127.0.0.1:<port>/#<token>`. Every API call needs that token, and it changes on every start.
+- From another machine: `ssh -L 8790:127.0.0.1:8790 <host>`, then open the printed URL.
+
+**MCP client.** Until P1.7 the server's URL and token come from the environment, so re-add it after each restart:
+
+```bash
+claude mcp add switchyard -e SWITCHYARD_URL=http://127.0.0.1:8790 -e SWITCHYARD_TOKEN=<token> \
+  -e PYTHONPATH=<this checkout> -- python3 -m switchyard mcp
+```
+
+Tests: `python3 -m unittest discover -s tests`.
+
 ## Repos using these conventions
 
 Adoption status is tracked in each adopting project, not here.

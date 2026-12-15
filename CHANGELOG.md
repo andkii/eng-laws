@@ -6,6 +6,15 @@ Law text only; no hook or agent behavior change.
 
 - Delegation law: replace "No unattended loops" with "Autonomy ends at the PR". Unattended and parallel agents (including automatic review loops) are allowed; a writing agent works under "Same enforcement, or less access", in its own worktree and branch, and its only code output is a PR. Unattended output still passes cold review before In Review. The human gate is approval of the PR and of Done, not presence. Unattended loops need a hard cap and a log.
 
+### Switchyard
+
+No change to the laws, hooks or agents.
+
+- Design and research docs (`docs/designs/switchyard.md`, `docs/research/agent-orchestrators.md`).
+- P0: spike results and the Plane tracker adapter (`adapters/plane.py`).
+- P1, P1.5: read-only dashboard (`python3 -m switchyard serve`): sessions, tasks, PRs and usage on one screen, task drawer, session log tails.
+- P1.6: MCP server with read tools (`python3 -m switchyard mcp`) and the Ask box (`POST /api/ask`). Review fixes: a page that closes or replaces a question stops its `claude` at once instead of holding the Ask slot; a `claude` that exits early or a `state_dir` that cannot be created comes back as an error, not an empty answer; malformed `tools/call` params no longer end the MCP server.
+
 ## 0.1.5
 
 - Delegation law: add "Choose the delegate" (Claude or Codex, with a default split; a Claude subagent brief states `[claude: <reason>]` when Codex is installed).

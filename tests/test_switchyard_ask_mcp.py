@@ -3,7 +3,9 @@ A real web.Server on 127.0.0.1 with a fake tracker and a fake claude; the MCP se
 Run: python3 -m unittest discover -s tests -v
 """
 import http.client
+import io
 import json
+import socket
 import os
 import subprocess
 import sys
@@ -36,6 +38,8 @@ FAKE_CLAUDE = """
     mode = os.environ.get("FAKE_MODE", "ok")
     if mode == "sleep":
         time.sleep(30)
+    if mode == "crash":
+        sys.stderr.write("noise\\n" * 5000 + "boom: not logged in\\n"); sys.exit(3)
     out = lambda e: print(json.dumps(e), flush=True)
     out({"type": "system", "subtype": "init", "tools": ["mcp__switchyard__get_overview"]})
     out({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__switchyard__get_overview"}]}})
@@ -133,6 +137,19 @@ class McpProtocol(unittest.TestCase):
         self.assertEqual([t["name"] for t in listed], [t.name for t in mcp.TOOLS if t.phase in mcp.SHIPPED_PHASES])
         self.assertEqual({t["name"] for t in listed}, P16_TOOLS)
         self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in listed))
+
+    def test_malformed_params_do_not_end_the_server(self):
+        # code review P1.6: a list as arguments raised AttributeError and ended the stdio loop
+        bad = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_prs", "arguments": ["x"]}}
+        self.assertEqual(mcp.handle(bad)["error"]["code"], -32602)
+        self.assertEqual(mcp.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": "x"})["error"]["code"], -32602)
+        out = io.StringIO()
+        real = mcp.handle
+        with mock.patch.object(mcp, "handle", side_effect=[RuntimeError("boom"), real({"jsonrpc": "2.0", "id": 4, "method": "ping"})]):
+            mcp.main(io.StringIO('{"jsonrpc": "2.0", "id": 3, "method": "ping"}\n{"jsonrpc": "2.0", "id": 4, "method": "ping"}\n'), out)
+        replies = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([(r["id"], "error" in r) for r in replies], [(3, True), (4, False)])
+        self.assertEqual(replies[0]["error"]["code"], -32603)
 
     def test_missing_environment_is_a_tool_error(self):
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -247,6 +264,45 @@ class AskEndpoint(Fixture):
         self.usage[0]["observed_at"] = int(time.time()) - 1000          # stale: counts as unknown (D11)
         self.c.run_source("claude_usage")
         self.assertEqual(self.post({"text": "q"})[0], 200)
+
+
+class AskDisconnect(Fixture):
+    def test_closed_page_frees_the_slot_at_once(self):
+        # code review P1.6: claude kept the slot until its next write, so the page's next question got 409
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "sleep"}):
+            raw = json.dumps({"text": "q"}).encode()
+            sock = socket.create_connection(("127.0.0.1", self.port))
+            sock.sendall(b"POST /api/ask HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n%s: %s\r\nContent-Type: application/json\r\n"
+                         b"Content-Length: %d\r\n\r\n" % (self.port, web.TOKEN_HEADER.encode(), TOKEN.encode(), len(raw)) + raw)
+            self.assertIn(b"200", sock.recv(64))
+            sock.close()
+            deadline = time.monotonic() + 3
+            status = None
+            while time.monotonic() < deadline:
+                status = self.post({"text": "q2"})[0] if not self.server.asker.lock.locked() else None
+                if status:
+                    break
+                time.sleep(0.1)
+        self.assertEqual(status, 200)
+
+
+class AskStateDir(Fixture):
+    def test_unwritable_state_dir_is_reported(self):
+        # code review P1.6: makedirs failed after the 200 headers and the page got an empty stream
+        with open(os.path.join(self.tmp.name, "state"), "w"):
+            pass                                  # a file where the directory should be
+        status, events = self.post({"text": "q"})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0]["error"].startswith("cannot start claude: "), events)
+
+
+class AskCrash(Fixture):
+    def test_exit_without_result_is_reported(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "crash"}):
+            status, events = self.post({"text": "q"})
+        self.assertEqual(status, 200)
+        self.assertEqual(events, [{"type": "done", "conversation": None, "error": "claude exited 3: noise noise boom: not logged in"}])
 
 
 class AskTimeout(Fixture):
