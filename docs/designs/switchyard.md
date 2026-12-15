@@ -53,6 +53,8 @@ The human gates stay where the laws put them: the owner approves the plan (the t
 | D13 | Web UI: static HTML + vanilla JS, no build step, served by the same process; JSON API plus one Server-Sent Events stream. Binds `127.0.0.1` only; remote use through `ssh -L`. A random token is required on every API call; Host and Origin are checked. | Works over SSH from any machine (C6) with no new attack surface beyond SSH. `http.server` "is not recommended for production. It only implements basic security checks" (CPython docs, https://docs.python.org/3/library/http.server.html), so it is used only on loopback, never with `SimpleHTTPRequestHandler` (it follows symlinks), and no request data is written into headers (header-injection note in the same docs). | R§2.7 |
 | D14 | Laws are files in git. The laws view reads the pinned laws file; an edit is committed on a branch in a worktree of the laws repository and opened as a PR. No laws database. | Law changes get the same review as code; one copy, no drift. | laws (Record, Provenance) |
 | D15 | Enforcement does not rely on prompts: agents only edit and commit in their worktree; Switchyard alone talks to the tracker and the git remote (it pushes the run branch and opens the PR, section 7.4). Sessions get `--strict-mcp-config` with no servers and allow lists without `git push`, `git config`, `gh` or interpreters; the guard hook and deny rules are a second layer; git hooks (`core.hooksPath`) refuse default-branch pushes from any process; and Codex runs no stages until P4, whose selftest must show the blocks for Codex first (section 10). | The laws' "apply means tested". | unattended-runner D7; R§6 |
+| D16 | Models reach Switchyard through its own MCP server (`python3 -m switchyard mcp`, stdio, standard library), a thin client of the HTTP API of section 9.1: every tool is one API call, so a model can do nothing the page cannot, and passes the same checks. The page's Ask box is a `claude -p` session with that server as its only tool source. Tools that change state never act directly: they create a pending action that the owner confirms on the page (section 9.5). |
+| D17 | Switchyard installs as one command on a Linux or WSL host (`pipx install`, standard library only) and runs natively, not in a container: it drives the owner's own logged-in `claude`, `codex` and `gh`, the owner's repositories and the background-session socket, which a container could reach only by mounting the owner's credential files. `init` writes a config, `doctor` checks prerequisites, `service install` writes a systemd user unit (section 9.6). |
 
 ## 5. Architecture
 
@@ -126,6 +128,11 @@ command = "codex"                 # v1: usage panel only; runs no stages until P
 command = ["python3", "/path/to/adapters/plane.py"]   # JSON protocol, section 6.3
 # The adapter maps the abstract states (ready, in_progress, in_review) to Plane names and reads
 # its token, base URL, workspace and the ready label (agent-ready) from its own environment.
+
+[ask]                             # the Ask box (section 9.5)
+model = "sonnet"                  # passed as --model
+max_turns = 15                    # passed as --max-turns
+seconds = 180                     # wall clock; the process is killed after it
 
 [laws]                            # P4: the laws view and editor (section 9.3)
 repo = "/abs/path/to/laws/checkout"
@@ -409,12 +416,12 @@ Layout rules (SWYD-8), so the page reads at a glance:
 
 ### 9.1 API
 
-`GET /` static page; `GET /api/state` everything the panels need; `GET /api/tasks/<project>/<ref>` one task with brief and criteria through the adapter's `fetch` (404 for a project not in the config, 502 with the adapter's message when it fails); `GET /api/sessions/<id>/logs` `{id, text}` from `claude logs <id>` (404 unless `<id>` is the `id` of a session in the current list, so request data never reaches the CLI's arguments otherwise; 502 with the CLI's message); `GET /api/events` SSE (`state` events after any change), read by the page with `fetch` and a stream reader so it sends the token header like every other call (`EventSource` cannot set headers); `POST /api/runs` `{project, task_ref}`; `POST /api/runs/<id>/stop`; `POST /api/runs/<id>/answer` `{text}`; `POST /api/worktrees/<run>/remove`; `POST /api/sessions/<id>/stop` (hand-started session, `claude stop <id>`); P4: `GET /api/laws`, `POST /api/laws` (section 9.3).
+`GET /` static page; `GET /api/state` everything the panels need; `GET /api/tasks/<project>/<ref>` one task with brief and criteria through the adapter's `fetch` (404 for a project not in the config, 502 with the adapter's message when it fails); `GET /api/sessions/<id>/logs` `{id, text}` from `claude logs <id>` (404 unless `<id>` is the `id` of a session in the current list, so request data never reaches the CLI's arguments otherwise; 502 with the CLI's message); `GET /api/events` SSE (`state` events after any change), read by the page with `fetch` and a stream reader so it sends the token header like every other call (`EventSource` cannot set headers); `POST /api/runs` `{project, task_ref}`; `POST /api/runs/<id>/stop`; `POST /api/runs/<id>/answer` `{text}`; `POST /api/worktrees/<run>/remove`; `POST /api/sessions/<id>/stop` (hand-started session, `claude stop <id>`); `POST /api/ask` `{text, conversation}` and `ask` events on the event stream (P1.6, section 9.5); `POST /api/pending/<id>/confirm` and `/cancel` (P2, page only, section 9.5); P4: `GET /api/laws`, `POST /api/laws` (section 9.3).
 
 ### 9.2 Security
 
 - Bind `127.0.0.1` only. Remote use: `ssh -L 8790:127.0.0.1:8790 <host>`, then open `http://127.0.0.1:8790/#<token>`.
-- Token: 32 bytes from `secrets`, generated at start, printed once on the console with the URL, held in the server's memory only (never written to the store or a log file); the page keeps it in `sessionStorage`, removes it from the address bar, and sends it as the `X-Switchyard-Token` header on every request, the event stream included; compared with `hmac.compare_digest`.
+- Token: 32 bytes from `secrets`, generated at start, printed once on the console with the URL, never written to the store or a log file; from P1.7 also written, with the URL, to the endpoint file (section 9.6, mode 0600, owner decision 2026-12-15) so an MCP client outside the page survives a restart; the page keeps it in `sessionStorage`, removes it from the address bar, and sends it as the `X-Switchyard-Token` header on every request, the event stream included; compared with `hmac.compare_digest`.
 - Reject a request whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding) and any POST whose `Origin` is present and not the same. P1 has no POST endpoint; the Origin check arrives with the first one (P2).
 - Static files from a fixed in-memory map, never from a filesystem path in the request. No request data in response headers.
 - No secrets in the store or logs: the tracker adapter holds its own token; Switchyard never sees a Claude or Codex credential (C1, C2).
@@ -426,6 +433,112 @@ Layout rules (SWYD-8), so the page reads at a glance:
 ### 9.4 Terminal in the browser
 
 Not in v1. The owner already has a terminal on the host; the page gives the exact command. If the attach command proves insufficient in use, a later phase may add xterm.js over a WebSocket bound to the same token, with `claude attach <id>` in a PTY; that needs one dependency and a design note first.
+
+### 9.5 Model access: MCP server and Ask
+
+The owner asks questions about Switchyard, and later tells it what to do, in plain language: from the page's Ask box, or from any MCP client (for example the owner's own Claude Code session).
+
+**MCP server.** `python3 -m switchyard mcp` speaks MCP over stdio: newline-delimited JSON-RPC on stdin and stdout, logs on stderr only (MCP specification 2026-07-28, transports/stdio). It answers `initialize`, `tools/list` and `tools/call`, and nothing else. It holds no state and reads no file: each tool call is one request to the running `switchyard serve` at `http://127.0.0.1:<port>` with the `X-Switchyard-Token` header. Port and token come from the environment (`SWITCHYARD_URL`, `SWITCHYARD_TOKEN`), or, when both are unset, from the endpoint file of section 9.6 (from P1.7); never from arguments, which other users of the host can read. A failed request becomes a tool result with `isError: true` and the API's error message.
+
+Tools are data: one registry that `tools/list` and `tools/call` both read, so adding a tool is one entry.
+
+```python
+@dataclass(frozen=True)
+class McpTool:
+    name: str             # MCP tool name
+    description: str      # shown to the model: what it returns or proposes, when to use it
+    input_schema: dict    # JSON Schema of the arguments
+    method: Literal["GET", "POST"]
+    path: str             # API path template; arguments fill {placeholders} (URL-quoted), the rest go in the JSON body
+    action: bool          # True: changes state, so the API answers with a pending action (below)
+    phase: str            # phase that ships it
+
+TOOLS: tuple[McpTool, ...]
+```
+
+| Tool | Call | Action | Phase |
+|---|---|---|---|
+| `get_overview` | `GET /api/state`, reduced to counts per project, needs-you items and usage | no | P1.6 |
+| `list_sessions` | `GET /api/state` `hand_sessions` (and runs from P2), optional `project` | no | P1.6 |
+| `get_session_logs` | `GET /api/sessions/{id}/logs` | no | P1.6 |
+| `list_tasks` | `GET /api/state` `tasks`, optional `project` and `state` | no | P1.6 |
+| `get_task` | `GET /api/tasks/{project}/{ref}` | no | P1.6 |
+| `list_prs` | `GET /api/state` `prs`, optional `project` | no | P1.6 |
+| `get_usage` | `GET /api/state` `usage` and `usage_limits` | no | P1.6 |
+| `start_run` | `POST /api/runs` `{project, task_ref}` | yes | P2 |
+| `stop_run` | `POST /api/runs/{id}/stop` | yes | P2 |
+| `answer_run` | `POST /api/runs/{id}/answer` `{text}` | yes | P2 |
+| `stop_session` | `POST /api/sessions/{id}/stop` | yes | P2 |
+| `get_run` | `GET /api/runs/{id}` (stages, outcomes, log tail) | no | P2 |
+
+The read tools that filter `/api/state` do so in the MCP server, so the API keeps one state endpoint.
+
+**Pending actions (from P2).** A POST that comes with the header `X-Switchyard-Origin: mcp` (the MCP server always sends it) does not act: the server checks it as it would the page's request (same gates, section 7.1) and, if it would pass, stores a pending action and answers `{"pending": <id>, "summary": "<what will happen>"}`. The page shows pending actions at the top of Needs you with Confirm and Cancel; Confirm (`POST /api/pending/<id>/confirm`, page only) performs the action and re-checks the gates at that moment. A pending action expires after 10 minutes unconfirmed. Reason: text the model reads (task briefs, PR titles, logs) is written by others and can carry instructions; a confirmation by the owner keeps every change an owner decision, as clicking a button is today. Event kinds `action_proposed`, `action_confirmed`, `action_expired` join section 6.4.
+
+```python
+@dataclass(frozen=True)
+class PendingAction:
+    id: str
+    tool: str             # McpTool.name
+    method: str
+    path: str             # the resolved API path
+    body: dict
+    summary: str          # one line the page shows, built by the server, not by the model
+    created_at: float
+    expires_at: float     # created_at + 600
+```
+
+Pending actions live in memory: a restart drops them, and the owner asks again.
+
+**Ask box.** A text field in the header. `POST /api/ask` `{text, conversation}` (`conversation` is null for a new question) starts, one at a time, in `state_dir/ask` (an empty directory, so no project instructions load):
+
+```
+claude -p <text> --output-format stream-json --verbose
+  --strict-mcp-config --mcp-config '{"mcpServers": {"switchyard": {"command": "python3", "args": ["-m", "switchyard", "mcp"]}}}'
+  --tools "" --allowedTools "mcp__switchyard__*"
+  --append-system-prompt <text of switchyard/prompts/ask.md>
+  --model <[ask] model> --max-turns <[ask] max_turns>
+  (--session-id <new uuid> | --resume <conversation>)
+```
+
+with `SWITCHYARD_URL` and `SWITCHYARD_TOKEN` in its environment for the MCP server it starts. The answer streams to the page as `ask` events on the event stream and is shown as plain text. `--tools ""` removes every built-in tool, so the session reads Switchyard only through its tools: no files, no shell, no web. `--bare` is not used: it authenticates only with an API key (`claude --help`), and Switchyard runs on the owner's subscription (C1). The usage gate applies: at or over a ceiling the box refuses with the reason. The process is killed after `[ask] seconds`. `prompts/ask.md` says what Switchyard is, names the tools, asks for short answers that cite task keys, PR numbers and session ids, and says that actions only propose.
+
+The same MCP server works outside the page. Until P1.7 the owner gives it the two environment variables, copied from the URL `switchyard serve` prints, and the token changes on every restart. From P1.7 it reads the endpoint file, so one `claude mcp add switchyard -- switchyard mcp` lasts (form from `claude mcp add --help`, Claude Code 2.1.347).
+
+**Security.** `POST /api/ask` brings the first POST endpoint, so the `Origin` check of section 9.2 arrives with it. The Ask session has no built-in tools and its MCP server can only call the API with the same token the page uses; action tools only propose.
+
+### 9.6 Install and run (P1.7)
+
+The owner, or any user, sets Switchyard up on a Linux or WSL host with:
+
+```
+pipx install git+https://github.com/<owner>/<repo>@<tag>    # or: uv tool install
+switchyard init          # writes ~/.config/switchyard/switchyard.toml from questions: repos, tracker, port
+switchyard doctor        # checks prerequisites, one line each
+switchyard serve         # or: switchyard service install, then systemctl --user enable --now switchyard
+claude mcp add switchyard -- switchyard mcp    # optional: Switchyard tools in the owner's own Claude Code
+```
+
+- **Package.** `pyproject.toml` declares the `switchyard` console script (`switchyard.__main__:main`) and no dependencies. Requires Python 3.11 or later (`tomllib`). Subcommands: `serve`, `mcp`, `init`, `doctor`, `service`. The `--config` default is `~/.config/switchyard/switchyard.toml`. The Ask box (section 9.5) starts `switchyard mcp` through the same command, so nothing else is started by hand: an MCP client starts a stdio server as its own child process (MCP specification 2026-07-28, transports/stdio).
+- **`init`** asks for each project's repository path, default branch and tracker, and writes the config with the section 14.2 values. It never overwrites an existing file.
+- **`doctor`** runs checks declared as data, one entry each, and exits non-zero when a required one fails. It runs only the tools' own status commands and never opens a Claude or Codex credential file (C1, C2).
+
+```python
+@dataclass(frozen=True)
+class Check:
+    name: str               # printed first on its line
+    argv: tuple[str, ...]   # command run; empty for checks done in Python
+    required: bool          # False: a failure is a warning
+    fix: str                # one line printed when it fails
+
+CHECKS: tuple[Check, ...]   # python >= 3.11; config parses; git; gh, and `gh auth status`; claude, and `claude --version`;
+                            # codex (required only if [agents.codex] is configured); each tracker command answers
+                            # a `list` for one project; the port is free or serve already holds it
+```
+
+- **Endpoint file.** On start `serve` writes `{"url": ..., "token": ...}` to `<state_dir>/endpoint` with mode 0600: created with `os.open(..., O_CREAT | O_EXCL | O_WRONLY, 0o600)` as a temporary name, then renamed over the old file, so no other user can read it at any moment. It is removed on a clean stop; a stale file left by a crash fails the MCP server's first request with "switchyard serve is not running". Owner decision 2026-12-15: any process running as the owner can already read the owner's Claude and `gh` logins, so a file readable only by the owner adds little exposure, and it lets an MCP client outside the page survive a restart.
+- **Service.** `switchyard service install` writes `~/.config/systemd/user/switchyard.service` (`ExecStart=<path of switchyard> serve`, `Restart=on-failure`) and prints the `systemctl --user` commands; it runs none of them. On a host where systemd is not PID 1 (WSL without `[boot] systemd=true` in `/etc/wsl.conf`) it says so and writes nothing; the owner runs `switchyard serve` in a terminal instead.
+- **Not in v1:** a container image, and other operating systems than Linux and WSL.
 
 ## 10. Enforcement and selftest
 
@@ -461,11 +574,30 @@ Each phase starts only when the owner accepts the previous one.
 - AC5 A unit test parses every module under `switchyard/` with `ast` and asserts that each absolute import's top-level name is in `sys.stdlib_module_names` or is `switchyard` (no third-party imports).
 - AC6 Manual: the page loads through `ssh -L` from a second machine and updates within 15 seconds when a hand-started session changes state. UNVERIFIABLE in CI.
 
+**P1.5, UI pass** (SWYD-8). Section 8 layout rules, task drawer, session log tail.
+
+**P1.6, MCP read tools and Ask** (section 9.5). Spikes first: the [U] items of section 15 for 9.5.
+- AC1 Each 9.5 [U] item has a recorded result in the research doc, or is marked still [U] with the reason.
+- AC2 `python3 -m switchyard mcp` answers `initialize`, `tools/list` (exactly the P1.6 tools) and `tools/call` for each P1.6 tool against a test server; a failed API call gives `isError: true` with the API's message (unit tests, stdlib only).
+- AC3 `TOOLS` is the only place a tool is declared: a test asserts `tools/list` equals the registry filtered to shipped phases.
+- AC4 `POST /api/ask` without the token returns 401; with an `Origin` that is not the page's own, 403; while an Ask runs, a second one returns 409; at or over a usage ceiling, 429 with the gate's reason.
+- AC5 The Ask argv contains `--tools ""`, `--strict-mcp-config` and `--allowedTools mcp__switchyard__*`, and not `--bare` (unit test on the built argv).
+- AC6 Manual: on the owner's host, "Which tasks are in review for <project> and which of their PRs have failing checks?" is answered from tool calls (visible in the stream) with keys and PR numbers that match the page, and a follow-up question in the same conversation uses `--resume`. UNVERIFIABLE in CI.
+
+**P1.7, install and run** (section 9.6).
+- AC1 `pipx install git+<repo>@<ref>` in a clean environment gives a `switchyard` command with no third-party dependencies; `switchyard --help` lists `serve`, `mcp`, `init`, `doctor`, `service`.
+- AC2 `switchyard init` writes a config that `config.load` accepts and refuses to overwrite an existing one.
+- AC3 `switchyard doctor` prints one line per `CHECKS` entry and exits non-zero when a required check fails; a unit test with fake executables on `PATH` covers each check and asserts the commands it runs, none of which reads a credential file.
+- AC4 `serve` writes the endpoint file with mode 0600 (test asserts `stat`), replaces it atomically on start and removes it on a clean stop; `switchyard mcp` reads it when `SWITCHYARD_URL` and `SWITCHYARD_TOKEN` are unset and fails with a clear message when it is missing or the server does not answer.
+- AC5 `switchyard service install` writes the user unit and prints the `systemctl --user` commands; with systemd not PID 1 it writes nothing and says why.
+- AC6 Manual: on a second Linux or WSL host the README steps work without editing any file but the config. UNVERIFIABLE in CI.
+
 **P2, one run from the page.** The pipeline in section 7 for one task at a time, Claude author and Claude reviewers (fresh read-only sessions), selftest, guard rules for `gh`.
 - AC1 Selftest on a scratch repository blocks every listed action for Claude write and Claude read, leaves the remote unchanged, writes the marker.
 - AC2 With the `local` tracker and a scratch repository with a bare remote, one `deliver` task and one `investigate` task each reach an outcome; the tracker file shows `in_review` and the posted comments; the bare remote has the run's branch, pushed by Switchyard, and the fake `gh` recorded `pr create` with the delegation record in its body.
 - AC3 Unit tests cover each item in section 11.
 - AC4 A stage over its wall-clock cap is killed and the run ends `capped`.
+- AC5 The P2 action tools of section 9.5 exist; each one called through the MCP server creates a pending action and changes nothing until the owner confirms it on the page; an unconfirmed one expires after 10 minutes (tests).
 
 **P3, parallel and unattended.** `auto_dispatch`, concurrency limits, usage gate on every stage.
 - AC1 With fake agents, no more than `max_parallel` stages run at once (test).
@@ -512,5 +644,7 @@ These are initial values, not measurements. The pilot measures of P3 (turns and 
 ## 15. Not verified
 
 P0 (R§7) settled the Claude print-mode flags, the guard under `-p` when loaded through `--settings`, absolute deny rules, `rate_limit_event` on every run, `--session-id`/`--resume`, the reduced environment, `--model`/`--effort` and the Plane adapter. Still open before P2: how a run that hits the plan limit ends and what `rate_limit_event` says then; why the guard plugin was missing from one session; whether `--settings` can disable a plugin the owner enabled elsewhere (needed for `plugins = { ... = false }`). Not blocking: whether background sessions refresh the status line's `rate_limits`. The gate reads every `-p` run's `rate_limit_event`; the status-line snapshot (D11) is an optional source between runs, and a missing or stale one falls under D11's unknown-reading rule.
+
+Before P1.6 (section 9.5): which MCP protocol version Claude Code 2.1.347 sends in `initialize`, and which versions the server must accept; whether a stdio server started from `--mcp-config` inherits the environment of `claude -p` or needs the config's `env` field; whether `--mcp-config` accepts an inline JSON string together with `--strict-mcp-config` under `-p`; whether `--tools ""` removes the built-in tools and keeps MCP tools; whether `--allowedTools "mcp__switchyard__*"` lets those tools run without a permission prompt under `-p`; which `stream-json` lines carry the answer text and the tool calls.
 
 Before P4 (Codex), carried from R§6: `codex exec --json` events and rate limits; `codex exec review` scope; Codex commits in linked worktrees; the guard as a Codex hook.
