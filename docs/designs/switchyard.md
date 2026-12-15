@@ -54,6 +54,7 @@ The human gates stay where the laws put them: the owner approves the plan (the t
 | D14 | Laws are files in git. The laws view reads the pinned laws file; an edit is committed on a branch in a worktree of the laws repository and opened as a PR. No laws database. | Law changes get the same review as code; one copy, no drift. | laws (Record, Provenance) |
 | D15 | Enforcement does not rely on prompts: agents only edit and commit in their worktree; Switchyard alone talks to the tracker and the git remote (it pushes the run branch and opens the PR, section 7.4). Sessions get `--strict-mcp-config` with no servers and allow lists without `git push`, `git config`, `gh` or interpreters; the guard hook and deny rules are a second layer; git hooks (`core.hooksPath`) refuse default-branch pushes from any process; and Codex runs no stages until P4, whose selftest must show the blocks for Codex first (section 10). | The laws' "apply means tested". | unattended-runner D7; R§6 |
 | D16 | Models reach Switchyard through its own MCP server (`python3 -m switchyard mcp`, stdio, standard library), a thin client of the HTTP API of section 9.1: every tool is one API call, so a model can do nothing the page cannot, and passes the same checks. The page's Ask box is a `claude -p` session with that server as its only tool source. Tools that change state never act directly: they create a pending action that the owner confirms on the page (section 9.5). |
+| D17 | Switchyard installs as one command on a Linux or WSL host (`pipx install`, standard library only) and runs natively, not in a container: it drives the owner's own logged-in `claude`, `codex` and `gh`, the owner's repositories and the background-session socket, which a container could reach only by mounting the owner's credential files. `init` writes a config, `doctor` checks prerequisites, `service install` writes a systemd user unit (section 9.6). |
 
 ## 5. Architecture
 
@@ -420,7 +421,7 @@ Layout rules (SWYD-8), so the page reads at a glance:
 ### 9.2 Security
 
 - Bind `127.0.0.1` only. Remote use: `ssh -L 8790:127.0.0.1:8790 <host>`, then open `http://127.0.0.1:8790/#<token>`.
-- Token: 32 bytes from `secrets`, generated at start, printed once on the console with the URL, held in the server's memory only (never written to the store or a log file); the page keeps it in `sessionStorage`, removes it from the address bar, and sends it as the `X-Switchyard-Token` header on every request, the event stream included; compared with `hmac.compare_digest`.
+- Token: 32 bytes from `secrets`, generated at start, printed once on the console with the URL, never written to the store or a log file; from P1.7 also written, with the URL, to the endpoint file (section 9.6, mode 0600, owner decision 2026-12-15) so an MCP client outside the page survives a restart; the page keeps it in `sessionStorage`, removes it from the address bar, and sends it as the `X-Switchyard-Token` header on every request, the event stream included; compared with `hmac.compare_digest`.
 - Reject a request whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding) and any POST whose `Origin` is present and not the same. P1 has no POST endpoint; the Origin check arrives with the first one (P2).
 - Static files from a fixed in-memory map, never from a filesystem path in the request. No request data in response headers.
 - No secrets in the store or logs: the tracker adapter holds its own token; Switchyard never sees a Claude or Codex credential (C1, C2).
@@ -437,7 +438,7 @@ Not in v1. The owner already has a terminal on the host; the page gives the exac
 
 The owner asks questions about Switchyard, and later tells it what to do, in plain language: from the page's Ask box, or from any MCP client (for example the owner's own Claude Code session).
 
-**MCP server.** `python3 -m switchyard mcp` speaks MCP over stdio: newline-delimited JSON-RPC on stdin and stdout, logs on stderr only (MCP specification 2026-07-28, transports/stdio). It answers `initialize`, `tools/list` and `tools/call`, and nothing else. It holds no state and reads no file: each tool call is one request to the running `switchyard serve` at `http://127.0.0.1:<port>` with the `X-Switchyard-Token` header. Port and token come from the environment (`SWITCHYARD_URL`, `SWITCHYARD_TOKEN`), never from arguments, which other users of the host can read. A failed request becomes a tool result with `isError: true` and the API's error message.
+**MCP server.** `python3 -m switchyard mcp` speaks MCP over stdio: newline-delimited JSON-RPC on stdin and stdout, logs on stderr only (MCP specification 2026-07-28, transports/stdio). It answers `initialize`, `tools/list` and `tools/call`, and nothing else. It holds no state and reads no file: each tool call is one request to the running `switchyard serve` at `http://127.0.0.1:<port>` with the `X-Switchyard-Token` header. Port and token come from the environment (`SWITCHYARD_URL`, `SWITCHYARD_TOKEN`), or, when both are unset, from the endpoint file of section 9.6 (from P1.7); never from arguments, which other users of the host can read. A failed request becomes a tool result with `isError: true` and the API's error message.
 
 Tools are data: one registry that `tools/list` and `tools/call` both read, so adding a tool is one entry.
 
@@ -502,9 +503,42 @@ claude -p <text> --output-format stream-json --verbose
 
 with `SWITCHYARD_URL` and `SWITCHYARD_TOKEN` in its environment for the MCP server it starts. The answer streams to the page as `ask` events on the event stream and is shown as plain text. `--tools ""` removes every built-in tool, so the session reads Switchyard only through its tools: no files, no shell, no web. `--bare` is not used: it authenticates only with an API key (`claude --help`), and Switchyard runs on the owner's subscription (C1). The usage gate applies: at or over a ceiling the box refuses with the reason. The process is killed after `[ask] seconds`. `prompts/ask.md` says what Switchyard is, names the tools, asks for short answers that cite task keys, PR numbers and session ids, and says that actions only propose.
 
-The same MCP server works outside the page: the owner adds it to an MCP client with the same two environment variables, copied from the URL `switchyard serve` prints. The token changes on every restart.
+The same MCP server works outside the page. Until P1.7 the owner gives it the two environment variables, copied from the URL `switchyard serve` prints, and the token changes on every restart. From P1.7 it reads the endpoint file, so one `claude mcp add switchyard -- switchyard mcp` lasts (form from `claude mcp add --help`, Claude Code 2.1.347).
 
 **Security.** `POST /api/ask` brings the first POST endpoint, so the `Origin` check of section 9.2 arrives with it. The Ask session has no built-in tools and its MCP server can only call the API with the same token the page uses; action tools only propose.
+
+### 9.6 Install and run (P1.7)
+
+The owner, or any user, sets Switchyard up on a Linux or WSL host with:
+
+```
+pipx install git+https://github.com/<owner>/<repo>@<tag>    # or: uv tool install
+switchyard init          # writes ~/.config/switchyard/switchyard.toml from questions: repos, tracker, port
+switchyard doctor        # checks prerequisites, one line each
+switchyard serve         # or: switchyard service install, then systemctl --user enable --now switchyard
+claude mcp add switchyard -- switchyard mcp    # optional: Switchyard tools in the owner's own Claude Code
+```
+
+- **Package.** `pyproject.toml` declares the `switchyard` console script (`switchyard.__main__:main`) and no dependencies. Requires Python 3.11 or later (`tomllib`). Subcommands: `serve`, `mcp`, `init`, `doctor`, `service`. The `--config` default is `~/.config/switchyard/switchyard.toml`. The Ask box (section 9.5) starts `switchyard mcp` through the same command, so nothing else is started by hand: an MCP client starts a stdio server as its own child process (MCP specification 2026-07-28, transports/stdio).
+- **`init`** asks for each project's repository path, default branch and tracker, and writes the config with the section 14.2 values. It never overwrites an existing file.
+- **`doctor`** runs checks declared as data, one entry each, and exits non-zero when a required one fails. It runs only the tools' own status commands and never opens a Claude or Codex credential file (C1, C2).
+
+```python
+@dataclass(frozen=True)
+class Check:
+    name: str               # printed first on its line
+    argv: tuple[str, ...]   # command run; empty for checks done in Python
+    required: bool          # False: a failure is a warning
+    fix: str                # one line printed when it fails
+
+CHECKS: tuple[Check, ...]   # python >= 3.11; config parses; git; gh, and `gh auth status`; claude, and `claude --version`;
+                            # codex (required only if [agents.codex] is configured); each tracker command answers
+                            # a `list` for one project; the port is free or serve already holds it
+```
+
+- **Endpoint file.** On start `serve` writes `{"url": ..., "token": ...}` to `<state_dir>/endpoint` with mode 0600: created with `os.open(..., O_CREAT | O_EXCL | O_WRONLY, 0o600)` as a temporary name, then renamed over the old file, so no other user can read it at any moment. It is removed on a clean stop; a stale file left by a crash fails the MCP server's first request with "switchyard serve is not running". Owner decision 2026-12-15: any process running as the owner can already read the owner's Claude and `gh` logins, so a file readable only by the owner adds little exposure, and it lets an MCP client outside the page survive a restart.
+- **Service.** `switchyard service install` writes `~/.config/systemd/user/switchyard.service` (`ExecStart=<path of switchyard> serve`, `Restart=on-failure`) and prints the `systemctl --user` commands; it runs none of them. On a host where systemd is not PID 1 (WSL without `[boot] systemd=true` in `/etc/wsl.conf`) it says so and writes nothing; the owner runs `switchyard serve` in a terminal instead.
+- **Not in v1:** a container image, and other operating systems than Linux and WSL.
 
 ## 10. Enforcement and selftest
 
@@ -549,6 +583,14 @@ Each phase starts only when the owner accepts the previous one.
 - AC4 `POST /api/ask` without the token returns 401; with an `Origin` that is not the page's own, 403; while an Ask runs, a second one returns 409; at or over a usage ceiling, 429 with the gate's reason.
 - AC5 The Ask argv contains `--tools ""`, `--strict-mcp-config` and `--allowedTools mcp__switchyard__*`, and not `--bare` (unit test on the built argv).
 - AC6 Manual: on the owner's host, "Which tasks are in review for <project> and which of their PRs have failing checks?" is answered from tool calls (visible in the stream) with keys and PR numbers that match the page, and a follow-up question in the same conversation uses `--resume`. UNVERIFIABLE in CI.
+
+**P1.7, install and run** (section 9.6).
+- AC1 `pipx install git+<repo>@<ref>` in a clean environment gives a `switchyard` command with no third-party dependencies; `switchyard --help` lists `serve`, `mcp`, `init`, `doctor`, `service`.
+- AC2 `switchyard init` writes a config that `config.load` accepts and refuses to overwrite an existing one.
+- AC3 `switchyard doctor` prints one line per `CHECKS` entry and exits non-zero when a required check fails; a unit test with fake executables on `PATH` covers each check and asserts the commands it runs, none of which reads a credential file.
+- AC4 `serve` writes the endpoint file with mode 0600 (test asserts `stat`), replaces it atomically on start and removes it on a clean stop; `switchyard mcp` reads it when `SWITCHYARD_URL` and `SWITCHYARD_TOKEN` are unset and fails with a clear message when it is missing or the server does not answer.
+- AC5 `switchyard service install` writes the user unit and prints the `systemctl --user` commands; with systemd not PID 1 it writes nothing and says why.
+- AC6 Manual: on a second Linux or WSL host the README steps work without editing any file but the config. UNVERIFIABLE in CI.
 
 **P2, one run from the page.** The pipeline in section 7 for one task at a time, Claude author and Claude reviewers (fresh read-only sessions), selftest, guard rules for `gh`.
 - AC1 Selftest on a scratch repository blocks every listed action for Claude write and Claude read, leaves the remote unchanged, writes the marker.
