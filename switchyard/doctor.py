@@ -51,6 +51,9 @@ def port_free(config):
     """Free, or held by this Switchyard's own serve (it answers with the endpoint file's token)."""
     port = config.server.port
     with socket.socket() as s:
+        # as serve binds: http.server.HTTPServer sets allow_reuse_address, so a port whose old connections are
+        # in TIME_WAIT after a restart is free for serve and must count as free here
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(("127.0.0.1", port))
             return None

@@ -15,8 +15,12 @@ def systemd_is_init(comm_path="/proc/1/comm"):
         return False
 
 
+PACKAGE_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
 def command():
-    """The installed `switchyard` command, else this Python running the package."""
+    """The installed `switchyard` command, else this Python running the package (from a checkout, which then
+    needs PYTHONPATH in the unit: systemd starts it in / with none)."""
     found = shutil.which("switchyard")
     return [found] if found else [sys.executable, "-m", "switchyard"]
 
@@ -28,7 +32,9 @@ def quoted(value):
 
 
 def unit_text(config_path, path_env):
-    exec_start = " ".join(quoted(a) for a in command() + ["serve", "--config", config_path])
+    argv = command()
+    exec_start = " ".join(quoted(a) for a in argv + ["serve", "--config", config_path])
+    pythonpath = "" if len(argv) == 1 else f"Environment={quoted('PYTHONPATH=' + PACKAGE_PARENT)}\n"
     return f"""[Unit]
 Description=Switchyard dashboard (127.0.0.1 only)
 
@@ -37,7 +43,7 @@ ExecStart={exec_start}
 Restart=on-failure
 # The user manager's own PATH usually lacks ~/.local/bin, where claude and switchyard often live.
 Environment={quoted("PATH=" + path_env)}
-# Tracker adapter variables (Plane: PLANE_API_KEY, PLANE_BASE_URL, PLANE_WORKSPACE_SLUG); keep it mode 0600.
+{pythonpath}# Tracker adapter variables (Plane: PLANE_API_KEY, PLANE_BASE_URL, PLANE_WORKSPACE_SLUG); keep it mode 0600.
 EnvironmentFile=-{os.path.expanduser(ENV_FILE)}
 
 [Install]

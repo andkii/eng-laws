@@ -5,7 +5,6 @@ running server through it. To rotate the token, stop `serve` and delete the file
 """
 import json
 import os
-import secrets
 
 NAME = "endpoint"
 
@@ -24,12 +23,6 @@ def read(state_dir):
     if isinstance(data, dict) and all(isinstance(data.get(k), str) and data[k] for k in ("url", "token")):
         return data
     return None
-
-
-def token(state_dir):
-    """The token kept in the file, else a new one."""
-    kept = read(state_dir)
-    return kept["token"] if kept else secrets.token_urlsafe(32)
 
 
 def write(state_dir, url, token_value):

@@ -74,22 +74,11 @@ class Endpoint(Temp):
         self.assertEqual(os.listdir(self.state), ["endpoint"])          # no temporary file left behind
         self.assertEqual(endpoint.read(self.state), {"url": "http://127.0.0.1:2", "token": "t1"})
 
-    def test_token_kept_or_new(self):
-        self.assertIsNone(endpoint.read(self.state))
-        first = endpoint.token(self.state)
-        self.assertGreaterEqual(len(first), 32)
-        self.assertNotEqual(first, endpoint.token(self.state))            # nothing kept yet: a new one each time
-        endpoint.write(self.state, "u", first)
-        self.assertEqual(endpoint.token(self.state), first)
-        with open(endpoint.path(self.state), "w") as f:
-            f.write('{"url": "u"}')                                       # no token: a new one
-        self.assertNotEqual(endpoint.token(self.state), first)
-
     def test_serve_reuses_its_token(self):
         # AC4: two starts, one token; the endpoint file names the URL the server listens on
         port = free_port()
         self.write_config(port=port)
-        tokens = []
+        tokens, opened = [], []
         for _ in range(2):
             proc = subprocess.Popen([sys.executable, "-m", "switchyard", "serve", "--config", self.config], cwd=ROOT,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -99,10 +88,15 @@ class Endpoint(Temp):
                 proc.terminate()
                 proc.wait(timeout=10)
                 proc.stdout.close()
-            opened = lines[1].split()[1]
-            self.assertEqual(opened, f"http://127.0.0.1:{port}/#{endpoint.read(self.state)['token']}")
+            opened.append(lines[1].split()[1])
             tokens.append(endpoint.read(self.state)["token"])
         self.assertEqual(tokens[0], tokens[1])
+        self.assertGreaterEqual(len(tokens[0]), 32)
+        # printed only when new: a service's output goes to the journal (code review P1.7)
+        self.assertEqual(opened, [f"http://127.0.0.1:{port}/#{tokens[0]}", f"http://127.0.0.1:{port}/"])
+        url = subprocess.run([sys.executable, "-m", "switchyard", "url", "--config", self.config], cwd=ROOT,
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(url.stdout.strip(), f"http://127.0.0.1:{port}/#{tokens[0]}")
         self.assertEqual(endpoint.read(self.state)["url"], f"http://127.0.0.1:{port}")
 
 
@@ -263,6 +257,21 @@ class Doctor(Temp):
             cfg = config.load(self.config)
             self.assertEqual(doctor.port_free(cfg), f"127.0.0.1:{port} is used by another program")
 
+    def test_port_after_restart(self):
+        # cold verifier P1.7: a just-stopped serve leaves TIME_WAIT connections; serve can bind again, so must doctor
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        client = socket.create_connection(("127.0.0.1", port))
+        accepted, _ = listener.accept()
+        accepted.close()                       # the server side closes first: its end goes to TIME_WAIT
+        client.close()
+        listener.close()
+        self.write_config(port=port)
+        self.assertIsNone(doctor.port_free(config.load(self.config)))
+
     def test_invalid_config(self):
         with open(self.config, "w") as f:
             f.write("[servr]\n")
@@ -311,6 +320,15 @@ class Service(Temp):
         self.assertEqual(code, 1)
         self.assertIn("not overwritten", text)
 
+    def test_checkout_unit_sets_pythonpath(self):
+        # code review P1.7: from a checkout, `python -m switchyard` in a unit started in / found no package
+        with mock.patch.object(service.shutil, "which", return_value=None):
+            unit = service.unit_text("/c.toml", "/usr/bin")
+        self.assertIn(f'Environment="PYTHONPATH={service.PACKAGE_PARENT}"', unit)
+        self.assertIn(f'ExecStart="{sys.executable}" "-m" "switchyard" "serve"', unit)
+        with mock.patch.object(service.shutil, "which", return_value="/bin/switchyard"):
+            self.assertNotIn("PYTHONPATH", service.unit_text("/c.toml", "/usr/bin"))
+
     def test_quoting(self):
         self.assertEqual(service.quoted('a b%c"d\\e'), '"a b%%c\\"d\\\\e"')
 
@@ -320,7 +338,7 @@ class Cli(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-m", "switchyard", "--help"], cwd=ROOT, capture_output=True, text=True,
                               timeout=30)
         self.assertEqual(proc.returncode, 0)
-        for name in ("serve", "mcp", "init", "doctor", "service"):
+        for name in ("serve", "mcp", "init", "doctor", "url", "service"):
             self.assertIn(name, proc.stdout)
 
     def test_mcp_takes_config(self):

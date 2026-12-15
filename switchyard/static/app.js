@@ -68,9 +68,16 @@ function fold(key, summary, rows) {
 }
 const show = project => !filter || project === filter;
 
+// A 401 means the token was rotated; only the printed URL gives the new one. Another tab may already hold it in
+// localStorage (shared by every tab of the origin), so remove only the token this tab sent.
+function forgetToken() {
+  if (localStorage.getItem(TOKEN_KEY) === token) localStorage.removeItem(TOKEN_KEY);
+}
+
 async function api(path) {
   const res = await fetch(path, {headers: {[TOKEN_HEADER]: token}, cache: "no-store"});
   const body = await res.json().catch(() => ({}));
+  if (res.status === 401) forgetToken();
   if (!res.ok) throw new Error(body.error || "HTTP " + res.status);
   return body;
 }
@@ -412,7 +419,7 @@ async function stream() {
     try {
       const res = await fetch("/api/events", {headers: {[TOKEN_HEADER]: token}, cache: "no-store", signal: abort.signal});
       if (res.status === 401) {
-        localStorage.removeItem(TOKEN_KEY);     // rotated: only the printed URL can give the new one
+        forgetToken();
         setStatus("token rejected: open the URL that switchyard serve printed", "down");
         return;
       }

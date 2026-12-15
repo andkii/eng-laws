@@ -247,11 +247,17 @@ class Server(ThreadingHTTPServer):
 
 
 def serve(config, collector):
-    server = Server(config.server.port, collector, endpoint.token(config.server.state_dir))
+    kept = endpoint.read(config.server.state_dir)
+    server = Server(config.server.port, collector, kept["token"] if kept else secrets.token_urlsafe(32))
     port = server.server_address[1]
     endpoint.write(config.server.state_dir, f"http://127.0.0.1:{port}", server.token)
     print(f"switchyard listening on 127.0.0.1:{port}", flush=True)
-    print(f"open: http://127.0.0.1:{port}/#{server.token}  (once per browser; then http://127.0.0.1:{port}/)", flush=True)
+    # The token is stable, so it is printed only when new: the output of a service goes to the journal.
+    if kept:
+        print(f"open: http://127.0.0.1:{port}/  (a new browser needs the URL with the token: switchyard url)", flush=True)
+    else:
+        print(f"open: http://127.0.0.1:{port}/#{server.token}  (once per browser; then http://127.0.0.1:{port}/)",
+              flush=True)
     print(f"remote: ssh -L {port}:127.0.0.1:{port} <this host>, then open the URL above", flush=True)
     collector.start()
     try:

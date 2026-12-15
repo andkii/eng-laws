@@ -1,127 +1,112 @@
-# eng-laws
+# Switchyard
 
-Source of truth for engineering laws that apply across all projects using AI-assisted development.
+Switchyard is a local dashboard and, step by step, an orchestrator for coding agents: Claude Code now, Codex later. It shows on one page every agent session on your machine, the tasks in your tracker, the open pull requests and how much of your plan's usage is left. It answers questions about all of that in plain language. From phase P2, it will also hand a ready task to an agent that works in its own git worktree and ends with a pull request for you to review.
 
-## What this is
+It runs on your machine, on your own Claude and Codex subscriptions: no API keys, and Switchyard never reads, stores or relays a Claude or Codex login. It is Python's standard library only, with no third-party dependencies, and it works with any tracker through a small adapter (Plane ships with it).
 
-These conventions govern how work is created, executed, reviewed, and recorded in any project where Claude Code (or equivalent agentic tools) are part of the development workflow. They are not tied to any specific stack, language, or codebase.
+This repository also holds the **engineering laws**, the rules every agent Switchyard runs must follow, and a Claude Code plugin that enforces some of them. See [The laws](#the-laws) below.
 
-Each project's `CLAUDE.md` incorporates the laws from `ENGINEERING_LAWS.md` via Claude Code's native `@import` syntax, alongside project-specific overrides (verification commands, architecture notes, resource lifecycle rules, etc.).
+## Status
 
-## How to use in a project
-
-Claude Code supports `@path/to/file.md` imports in `CLAUDE.md`. Add this repo as a git submodule at `.eng-laws/` and reference it at the top of the project's `CLAUDE.md`:
-
-```markdown
-@.eng-laws/ENGINEERING_LAWS.md
-
-# Project-specific overrides below
-```
-
-Or, if both repos live under the same parent directory (e.g. `~/dev/`):
-
-```markdown
-@../eng-laws/ENGINEERING_LAWS.md
-```
-
-The laws are read through the import, not copied. A submodule or a pinned checkout stays on one version until you deliberately bump it, so updating is a conscious step.
-
-## What goes here vs in project CLAUDE.md
-
-| Here (`ENGINEERING_LAWS.md`) | Per-project `CLAUDE.md` |
-|---|---|
-| Record Laws (session close, work tracking) | Verification command (`./scripts/check`, `pytest`, etc.) |
-| Worktree workflow | Resource lifecycle rules (Redis, DB, HTTP patterns) |
-| Ticket discipline (Plane in the examples; any tracker works) | Architecture overview |
-| Code quality laws (read-before-claim, declarative/imperative, debt-in-band) | Domain-specific key rules |
-| Review gate rules | Project structure |
-
-## Plugin
-
-This repo is also a Claude Code plugin and a single-plugin marketplace (`.claude-plugin/`). It enforces mechanically what the laws state in prose.
-
-| Component | Path | What it does |
+| Phase | What it gives you | State |
 |---|---|---|
-| Bash guard hook | `hooks/guard-bash.sh` (wrapper) and `hooks/guard.py`, registered in `hooks/hooks.json` | Blocks `git revert`; `--no-verify` (including `commit -n`, `am -n`, abbreviations, `-c core.hooksPath`, and `git config core.hooksPath`); any push whose destination is `main`/`master`; and `git commit` while the branch is `main`/`master` |
-| Verifier agent | `agents/verifier.md` | Read-only (`Read, Grep, Glob`) evaluator that checks acceptance criteria against the changed files with `file:line` evidence |
-| Block log and report | `hooks/blocklog.py`, `hooks/rules.py`, `hooks/report.py` | Records each block (rule id, git subcommand, time, redacted command) so false positives can be counted per rule; see "Block log" below |
-| Guard tests | `tests/test_guard.py` | Regression corpus of block and allow cases. Run `python3 -m unittest discover -s tests` |
+| P0 | Spike results; Plane tracker adapter | shipped |
+| P1, P1.5 | The dashboard: sessions, tasks, PRs and usage on one screen; task drawer; session log tails | shipped |
+| P1.6 | Ask box on the page, and an MCP server with the same read tools for any MCP client | shipped |
+| P1.7 | Install as a command: `init`, `doctor`, `url`, `service install`; a stable token | this release |
+| P2 | One run from the page: a Claude author and cold Claude reviewers, ending at a PR; Ask can propose actions you confirm | planned |
+| P3 | Parallel, unattended runs behind the usage gate | planned |
+| P4 | Codex runs and cross-vendor review; laws editor on the page | planned |
 
-**Guard requirements and limits.**
-- Requires `python3` (standard library only). It fails closed: a missing `python3`, an unreadable payload, or an unparseable git command blocks the call with a message instead of silently allowing it.
-- It tokenizes the command and judges only what sits at command position, so quoted text, `echo` arguments, comments and heredoc bodies never trigger it. It looks inside `if`/`for`/`while`/`case` bodies, `{ }` groups, functions, `$(...)`, backticks, `bash -c`, `eval`, `find -exec`, and wrappers such as `sudo`, `env`, `timeout`, `xargs`.
-- It tracks the working directory through `cd`, `pushd`/`popd`, `( )` subshell scope, `git -C`, `env -C`, and a fixed set of expansions: `$PWD`, `$HOME`, `$(pwd)`, `$(git rev-parse --show-toplevel)`, quoted or not. A command substitution never splits the command it sits in.
-- It tracks a branch moved by a `git switch`/`checkout` earlier in the same command, for the directory where the switch ran (path checkouts, `--detach` and `checkout -` are handled), and a worktree created by `git worktree add` earlier in the same command. `git push origin "$(git branch --show-current)"` resolves to the current branch.
-- It follows simple shell variables assigned at the top level of the same command (`BRANCH=feat/x; git push origin "$BRANCH"`, also `export`/`declare`/`readonly`/`local`) in push destinations and in `cd`, `pushd`, `git -C`, `env -C` and `git worktree add` targets, a `${VAR:-main}` default in a push destination (in a `cd` or `-C` target a `${VAR:-x}` fails closed), `cd -`, and a `mkdir x && cd x` target under an existing repository. `$PWD`, `$(pwd)` and the toplevel inside a value mean the directory at the moment of assignment, not the directory current when the variable is used. `unset NAME`, a `for NAME in` loop, `select NAME in` and `read NAME` forget an earlier assignment (the variable then counts as unassigned). A `for` loop over a literal path is therefore blocked for `git commit` (fails closed), and a push to a loop variable is allowed because an unassigned variable is out of scope. A value longer than 4,096 characters is dropped, so a self-doubling chain such as `A=$A$A` cannot exhaust memory; the variable then fails closed.
-- Not followed: an assignment inside an `if`/`for`/`{ }`/function body, which means the guard silently keeps using the earlier top-level value (or none), `+=`, an empty value (`D=` is not treated as `cd` to home), the `env --chdir=` spelling, a literal loop list (`for b in main master`), a value holding `refs/heads/...` or `HEAD:...`, and `$(...)` values other than the current-branch queries. A checkout that creates a local branch from `origin/<name>` (DWIM or `--track`) counts as a switch.
-- When the directory or branch cannot be determined, `git commit` and a push without a refspec are blocked with a message asking for a literal branch name and an absolute path. Known friction: a bare command substitution as a push destination (`git push origin $(some-command)`), any `$VAR` with no assignment in the same command, or any other `$(...)`, in a `cd`/`-C` target, and `git init x && cd x && git commit` outside a repository (the new repository does not exist yet when the guard runs). Inside a repository, `git init x`/`git clone … x` followed by `cd x && git commit` is judged against the parent repository's branch, not the new one. A variable with no assignment in the same command (loop variable, value from the environment) is not judged: it is variable indirection, out of scope below.
-- It is a guard against mistakes, not a sandbox. Out of scope: other variable indirection (`g=git; $g revert`), aliases, scripts, `ssh`/`watch`/`parallel`/`env -S` wrappers, `GIT_*` environment overrides, and deliberate obfuscation. Edits made through tools other than Bash are not covered.
-- It blocks `--no-verify` unconditionally, which is stricter than the law's "unless the user explicitly requests it". If the user requests it, the user runs the command themselves (the `!` prefix) or disables the plugin for that session.
+The full design, with its data model and decisions, is `docs/designs/switchyard.md`. The evidence behind it is `docs/research/agent-orchestrators.md`.
 
-A plugin-root `CLAUDE.md` is not loaded as context, so the laws still reach a project through the `@import` above; the plugin adds enforcement only.
+## Install
 
-Install: `claude plugin marketplace add andkii/eng-laws#<tag>` then `claude plugin install eng-laws@eng-laws`.
-
-### Block log
-
-Every block appends one JSON line to `${CLAUDE_PLUGIN_DATA}/blocks.jsonl`. Claude Code exports `CLAUDE_PLUGIN_DATA` to hook processes (hooks reference, "Command hook fields"); it resolves to `~/.claude/plugins/data/<id>/` (for this plugin, `~/.claude/plugins/data/eng-laws-eng-laws/`), is kept across plugin updates, and is deleted when the plugin is uninstalled from its last location. It is outside every repository. If the variable is unset or the write fails, logging is skipped silently and the block still happens.
-
-Each entry holds: `id` (8 hex chars, used to mark it), `ts` (UTC), `rule` (an id from `hooks/rules.py`), `sub` (git subcommand, `null` when unknown), `cwd` (basename only), and `cmd`. `cmd` is only the blocked git invocation's own words (at most 16), never the rest of the command line, so a secret in a chained `curl`, `docker login` or `export` cannot reach the log. For a command that would not parse (`unparseable-git`) it is the first 4 words from the first `git`; for an unreadable payload it is `null`. Each word is redacted on its own: a word containing whitespace (a commit message, a header value) becomes `<text>`, URL userinfo, values of `name=value` words whose name contains `pass`, `token`, `secret`, `key`, `auth` or `credential`, well-known token prefixes, and any 32+ character token-like string become `<redacted>`, `$HOME` becomes `~`, and the whole is capped at 200 characters. This is best effort: a secret passed as a bare git argument (`git commit -m hunter2`), or in an option whose name carries no secret word (`--push-option=secret=abc`), survives, and other absolute paths (for example `-C /path`) are kept, so treat the file as sensitive (it is created mode 0600). Long hex strings such as commit SHAs are redacted too. There is no rotation; delete the file to reset it.
-
-Read it (the path defaults to the data directory when `CLAUDE_PLUGIN_DATA` is set; otherwise pass `--file`):
-
-```sh
-python3 hooks/report.py --file ~/.claude/plugins/data/eng-laws-eng-laws/blocks.jsonl summary
-python3 hooks/report.py --file ... list --unreviewed
-python3 hooks/report.py --file ... mark <id> --note "dry run, not a real revert"          # false positive (default)
-python3 hooks/report.py --file ... mark <id> --verdict true-block
-```
-
-`summary` prints blocks, false positives (`fp`), confirmed true blocks (`true`) and unreviewed (`open`) per rule and per day. Marks are appended to the same file and the last mark for an id wins.
-
-### Delegating to Codex (machine setup)
-
-The laws reach Claude Code through the `@import` above and Codex through its own global instruction file. See the Delegation law for the policy. One-time setup per machine:
-
-1. **Install the official plugin, pinned.** `claude plugin marketplace add openai/codex-plugin-cc#v1.0.6 --scope user`, then `claude plugin install codex@openai-codex --scope user`, then `/codex:setup` (and `codex login` if it asks). Do not run `/codex:setup --enable-review-gate`: it makes two agents review each other in a loop and can drain usage quickly.
-2. **Give Codex the same laws.** `ln -s ~/.claude/eng-laws/ENGINEERING_LAWS.md ~/.codex/AGENTS.md`. Codex reads `~/.codex/AGENTS.md` first and then each project `AGENTS.md` from the repository root down. Checked on 2026-10-27 with a read-only `codex exec` in a scratch repository whose `AGENTS.md` held a marker: Codex quoted the marker and the Cold Review law, so it followed the symlink and merged both files. Bumping the pinned checkout updates Claude and Codex together.
-3. **Raise the instruction cap.** The Codex docs say it stops adding instruction files once their combined size reaches `project_doc_max_bytes` (32 KiB by default). Files load global first and then from the repository root down, so the project's files are the last added and the first to be cut. The laws alone are about 19 KB (19,304 bytes at this version). Set `project_doc_max_bytes = 65536` in `~/.codex/config.toml`; the cap and the cut order come from the docs and were not exercised.
-4. **Keep a project's `AGENTS.md` to project parameters.** Do not copy the laws into it; two copies drift.
-
-The eng-laws plugin also registers a `PreToolUse` hook on the `Agent` tool (`hooks/delegate-codex.py`). When `codex@...` appears in `~/.claude/plugins/installed_plugins.json`, it blocks any subagent that is not `codex:*`, except `web-fetch`, `claude-code-guide`, `statusline-setup`, and briefs containing `[claude: <reason>]`. The reasons stay in the transcript, so Codex and Claude delegations can be counted later. It allows everything when Codex is not installed and when it hits an internal error. The registry file path was observed on a working install; it is not in the Claude Code documentation.
-
-What the plugin does: `/codex:review` and `/codex:adversarial-review` are read-only; `/codex:rescue` hands a task to Codex, by default with a `workspace-write` sandbox and no approval prompts, in the git root of the session's working directory. It may tighten the wording of your task with its own prompting skill, but it adds no laws, so the laws arrive only through the files above. Its result comes back unreviewed. The rescue agent adds `--write` by default; to keep a rescue read-only, say so in the request (diagnosis or research only, no edits), which the agent's instructions treat as a reason to omit `--write`. The command has no working-directory option, so write delegation needs a Claude session started inside the worktree.
-
-Not verified: whether the guard in this repository can be registered as a Codex `PreToolUse` hook (the Codex docs describe such an event with the same stdin JSON and exit-2 contract), whether Codex rules cover commands run inside its sandbox, and whether a worktree under a trusted project inherits the project's trust. Until those are verified, use Codex for read-only work only, per the Delegation law.
-
-### Versioning
-
-`version` in `.claude-plugin/plugin.json` is the pin: installed repos stay on it until it changes. Every change that alters hook or agent behavior bumps `version` and gets a `CHANGELOG.md` entry. Add the marketplace at a tag (`#v0.1.0`) so adopters move only when they choose to.
-
-## Switchyard
-
-Switchyard (`switchyard/`) is a local dashboard and, from P2, orchestrator for Claude Code and Codex sessions that work on tracker tasks. It uses the standard library only and runs on subscriptions; it never reads, stores or relays a Claude or Codex login. Design: `docs/designs/switchyard.md`; evidence: `docs/research/agent-orchestrators.md`.
-
-**Shipped (P0 to P1.7).** One page, read only: sessions, tracker tasks, open PRs and usage against the ceilings, with a project filter, a task drawer and session log tails. An Ask box answers questions about that state, and `switchyard mcp` gives any MCP client the same read tools. Switchyard does not start agents yet: runs from the page come in P2.
-
-**Install and run** on Linux or WSL (Python 3.11 or later, `git`, `gh` signed in, `claude` signed in):
+You need Linux or WSL, Python 3.11 or later, `git`, the GitHub CLI `gh` (signed in), and Claude Code `claude` (signed in). Codex is optional.
 
 ```bash
-pipx install "git+https://github.com/andkii/eng-laws@main"   # or: uv tool install; no third-party dependencies
+pipx install "git+https://github.com/andkii/eng-laws@main"   # or: uv tool install ...
 switchyard init       # asks for the port and each project; writes ~/.config/switchyard/switchyard.toml
-switchyard doctor     # one line per check, with the fix for each failure
-switchyard serve      # prints the URL to open once
-claude mcp add switchyard -- switchyard mcp                   # optional: the read tools in your own Claude Code
+switchyard doctor     # checks everything above, one line each, with the fix for each failure
+switchyard serve      # starts the dashboard and prints the URL to open
 ```
 
-- **Tracker.** `init` sets up the Plane adapter that ships in the package (`switchyard/adapters/plane.py`). It reads `PLANE_API_KEY`, `PLANE_BASE_URL` and `PLANE_WORKSPACE_SLUG` from the environment of `serve`. The configuration format, with an example, is in design section 6.1.
-- **Token.** `serve` binds `127.0.0.1` only and prints `open: http://127.0.0.1:<port>/#<token>`. Open it once per browser. The page then remembers the token, so `http://127.0.0.1:<port>/` works, including after a restart. The token is kept in `~/.local/state/switchyard/endpoint` (mode 0600), which is also how `switchyard mcp` finds the server. To rotate the token, stop `serve`, delete that file, start `serve` again, and open the new URL.
-- **From another machine:** run `ssh -L 8790:127.0.0.1:8790 <host>`, then open the URL.
-- **As a service** (systemd as PID 1; on WSL, `[boot] systemd=true` in `/etc/wsl.conf`): `switchyard service install` writes `~/.config/systemd/user/switchyard.service` and prints the `systemctl --user` commands to run. Put the tracker variables in `~/.config/switchyard/env` as `KEY=value` lines, with mode 0600. The service's output, including the URL, is in `journalctl --user -u switchyard`.
-- **From a checkout** without installing: `python3 -m switchyard <command>`.
+Open the printed URL (`http://127.0.0.1:8790/#<token>`) once. The page remembers the token, so from then on `http://127.0.0.1:8790/` is enough, including after a restart. In a new browser, `switchyard url` prints the URL with the token again.
 
-Tests: `python3 -m unittest discover -s tests`.
+**Tracker.** `init` sets up the Plane adapter. It reads `PLANE_API_KEY`, `PLANE_BASE_URL` and `PLANE_WORKSPACE_SLUG` from the environment `serve` runs in. Another tracker needs an adapter: a command that answers JSON requests on stdin (design section 6.3).
 
-## Repos using these conventions
+**Run it as a service** (systemd must be PID 1; on WSL, put `[boot]` and `systemd=true` in `/etc/wsl.conf` and restart WSL):
 
-Adoption status is tracked in each adopting project, not here.
+```bash
+switchyard service install   # writes ~/.config/systemd/user/switchyard.service and prints the commands to run
+```
+
+Put the tracker variables in `~/.config/switchyard/env`, one `KEY=value` per line, with `chmod 600`. The unit runs with the `PATH` of the shell that installed it, so `claude` and `gh` are found.
+
+**From another machine:** `ssh -L 8790:127.0.0.1:8790 <host>`, then open the URL locally.
+
+**Without installing,** from a checkout: `python3 -m switchyard <command>`.
+
+## Use
+
+- **The page** has one screen and no scrolling:
+  - a summary strip: what needs you, busy sessions, open PRs and failing checks, tasks per state, and usage against your ceilings;
+  - panels for *Needs you*, *Sessions*, *Pull requests* and *Tasks*, which a project filter narrows to one project.
+  - Click a task to read its brief and criteria. Click a live session to see the tail of its log.
+- **Ask** (the field in the header) answers questions such as "which tasks are in review and which of their PRs fail checks?". It runs `claude -p` with Switchyard's own tools and nothing else: no shell, no file access, and a usage gate before every question. Follow-up questions continue the same conversation.
+- **In your own Claude Code:** `claude mcp add switchyard -- switchyard mcp` gives any session the same read tools (`get_overview`, `list_sessions`, `get_session_logs`, `list_tasks`, `get_task`, `list_prs`, `get_usage`).
+
+## Security
+
+- `serve` listens on `127.0.0.1` only. Every request must carry the right `Host` header, and every request that changes something must carry the page's own `Origin`, so other websites in your browser cannot reach it.
+- **The token.** Every API call needs a random token, so other local programs cannot reach the API either. On WSL that includes Windows programs, which reach WSL's loopback through `localhostForwarding`. The token matters most from P2 on, when the API starts agents that write to your repositories.
+  - It is kept in `~/.local/state/switchyard/endpoint` (mode 0600) and stays the same across restarts.
+  - `serve` prints it only when it makes a new one.
+  - To rotate it, stop `serve`, delete that file and start `serve` again.
+- Switchyard runs only the `claude`, `codex` and `gh` commands you are already signed in to, and never opens their credential files.
+
+## Configuration
+
+`~/.config/switchyard/switchyard.toml`, written by `switchyard init`:
+- `[server]`: port and state directory.
+- `[usage]`: the usage ceilings, beyond which nothing new starts.
+- `[agents.*]`: the agent commands.
+- `[trackers.*]`: the adapter commands.
+- `[ask]`: the Ask box's model, turn limit and time limit.
+- `[[projects]]`: one entry per repository, with its tracker project.
+
+The full format, with keys for later phases, is in design section 6.1.
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests     # Switchyard, the Plane adapter and the plugin's hooks
+```
+
+| Path | Job |
+|---|---|
+| `switchyard/web.py`, `static/` | HTTP API, event stream and the page (one HTML, one JS and one CSS file) |
+| `switchyard/collector.py` | Refreshes each source on its own interval and holds the page's state |
+| `switchyard/drivers/` | Claude Code (sessions, usage) and Codex (usage) |
+| `switchyard/tracker.py`, `switchyard/adapters/` | Tracker protocol; the Plane adapter, run as its own process |
+| `switchyard/githost.py` | Pull requests and checks through `gh` |
+| `switchyard/ask.py`, `mcp.py`, `prompts/` | The Ask box and the MCP server |
+| `switchyard/config.py`, `init.py`, `doctor.py`, `service.py`, `endpoint.py` | Configuration, setup, checks, the service unit, the endpoint file |
+
+Changes are recorded in `CHANGELOG.md`.
+
+## The laws
+
+`ENGINEERING_LAWS.md` holds the engineering laws: project-agnostic rules for agentic engineering work. They cover:
+- record keeping;
+- cold review;
+- worktrees;
+- ticket workflow;
+- testing and regression proof;
+- smallest sufficient change;
+- delegation;
+- production diligence.
+
+Projects import them into their `CLAUDE.md`. Every agent Switchyard runs works under them.
+
+The repository is also a Claude Code plugin (`eng-laws`) that enforces part of the laws: a Bash guard hook, a read-only verifier agent, a block log, and Codex delegation routing. How to adopt the laws and install the plugin is in `docs/laws.md`.
