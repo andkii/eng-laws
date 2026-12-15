@@ -1,4 +1,4 @@
-"""Tests for the Plane tracker adapter (adapters/plane.py), without network.
+"""Tests for the Plane tracker adapter (switchyard/adapters/plane.py), without network.
 
 The live check against a Plane project is recorded in docs/research/agent-orchestrators.md (P0).
 Run: python3 -m unittest discover -s tests -v
@@ -9,7 +9,7 @@ import subprocess
 import sys
 import unittest
 
-ADAPTERS = os.path.join(os.path.dirname(__file__), "..", "adapters")
+ADAPTERS = os.path.join(os.path.dirname(__file__), "..", "switchyard", "adapters")
 sys.path.insert(0, ADAPTERS)
 
 import plane  # noqa: E402
