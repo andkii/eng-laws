@@ -1,4 +1,4 @@
-# eng-laws
+# <img src="docs/assets/logo.png" alt="" height="80" align="absbottom"> eng-laws
 
 Rules for doing engineering work with AI coding agents such as Claude Code and Codex, and a Claude Code plugin that enforces some of them.
 
