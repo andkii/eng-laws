@@ -289,12 +289,12 @@ One executable per tracker. It reads one JSON object on stdin and writes one JSO
 
 | `op` | request fields | response |
 |---|---|---|
-| `list` | `project`, `state` (`ready` \| `in_progress` \| `in_review`, mapped by the adapter) | `{"tasks": [Task, ...]}` (without `brief` and `criteria` if the tracker makes them expensive) |
+| `list` | `project`, `states` (non-empty list of `ready` \| `in_progress` \| `in_review`, mapped by the adapter) | `{"tasks": {<state>: [Task, ...]}}`, one entry per requested state (tasks without `brief` and `criteria` if the tracker makes them expensive) |
 | `fetch` | `project`, `ref` | `Task` |
 | `comment` | `project`, `ref`, `body` (plain text; an adapter may render it) | `{}` |
 | `set_state` | `project`, `ref`, `state` (`in_progress` \| `in_review`) | `{}` |
 
-There is no `set_state` value for Done or closed, so Switchyard cannot send one. The Plane adapter reads its token, base URL and workspace from the environment, never from Switchyard's config. Readiness is one label, `agent-ready` (owner decision): the owner adds it when the acceptance criteria are final, so it also means plan approval. `list` with `state = ready` returns tasks that carry the label and whose state is in Plane's `backlog` or `unstarted` group; `plan_approved` is true exactly when the label is present. `kind` is the name after a `kind:` label (for example `kind:investigate`), or null; with two or more such labels it is their names joined by `,`, which no pipeline name can match (pipeline names are `[A-Za-z0-9_-]+`, checked at start), so dispatch refuses the task. The adapter refuses a `project` or `ref` that is not a Plane id. Its own settings (label name, kind prefix, state names, task URL template) are environment variables listed in its header. Criteria come from the description: every block after a heading that starts with "Acceptance criteria". A `local` tracker (a JSON file) ships for tests.
+There is no `set_state` value for Done or closed, so Switchyard cannot send one. The Plane adapter reads its token, base URL and workspace from the environment, never from Switchyard's config. Readiness is one label, `agent-ready` (owner decision): the owner adds it when the acceptance criteria are final, so it also means plan approval. One `list` call answers every requested state, so an adapter reads a project once per refresh: the Plane adapter spends 3 requests (project, states, labels) plus one per 100 work items, against Plane's default of 60 requests a minute per API key (`API_KEY_RATE_LIMIT`, self-hosting docs), shared with the owner's other tools; two Switchyard instances doing one `list` per state hit it (HTTP 429, 2026-12-14). `ready` returns tasks that carry the label and whose state is in Plane's `backlog` or `unstarted` group; `plan_approved` is true exactly when the label is present. `kind` is the name after a `kind:` label (for example `kind:investigate`), or null; with two or more such labels it is their names joined by `,`, which no pipeline name can match (pipeline names are `[A-Za-z0-9_-]+`, checked at start), so dispatch refuses the task. The adapter refuses a `project` or `ref` that is not a Plane id. Its own settings (label name, kind prefix, state names, task URL template) are environment variables listed in its header. Criteria come from the description: every block after a heading that starts with "Acceptance criteria". A `local` tracker (a JSON file) ships for tests.
 
 ### 6.4 Store (`state_dir/switchyard.sqlite3`)
 
@@ -384,6 +384,8 @@ A run waiting on a `needs_input` stage keeps the task `in_progress` and posts th
 
 Every 10 seconds the server runs `claude agents --json --all` and groups entries by `cwd` under the matching project (the longest `repo` that contains it, so worktrees count; otherwise "other"). The page shows name, kind, state, status and `waitingFor` when present, age, and the `claude attach <id>` command for background sessions; interactive sessions have no id (R§7.3).
 
+A session is live when its entry has `status`: Claude Code gives `status` and `waitingFor` only while the process exists (R§7.3). An entry without `status` keeps the last `state` its session wrote, so a `blocked` entry whose process is gone is not waiting for anyone; it is counted as "blocked, not running", never as needing the owner. For a live background session the page shows the tail of `claude logs <id>` with terminal escapes removed (`CSI`, `OSC`, other `ESC` sequences, and text a carriage return overwrote); `claude logs` reads from the background-session daemon, so it fails for a session whose process is gone, and the page shows that error.
+
 ## 8. Web UI
 
 One page, four panels, live through SSE:
@@ -395,11 +397,19 @@ One page, four panels, live through SSE:
 
 Secondary views: project task list from the tracker (`ready`, `in_progress`, `in_review`) with a Run button; run detail (stages, outputs, log tail); laws (section 9.3).
 
+Layout rules (SWYD-8), so the page reads at a glance:
+
+- At 1440x900 and wider the page does not scroll: a header holds the project filter, one usage meter per agent and window (fill to `used_pct`, a tick at the ceiling, red when at or over it, dimmed when older than `max_age_s`), a track of counts (ready, in progress, in review, open PRs with the failing count) and signal counts (needs you, busy, not running). Below it the panels are columns that scroll inside. Narrower screens stack the columns and scroll the page.
+- Nothing is hidden without a count: sessions that ended (`done`, `stopped`, `failed`, not live) and blocked sessions that are not running fold into a line that gives their number and opens the list.
+- The project filter applies to every panel and to the track; usage is per agent, so it ignores the filter.
+- A task title opens a drawer with the task's brief and acceptance criteria, fetched when opened (`fetch`, section 6.3); its key links to the tracker when the adapter gives a URL. A live background session has a Logs button that opens its log tail in the same drawer.
+- Each item is one line: a lamp (red needs you, green busy or checks passing, amber checks running, grey idle, hollow not running), the key or name, the title, then the facts on the right.
+
 ## 9. Server
 
 ### 9.1 API
 
-`GET /` static page; `GET /api/state` everything the panels need; `GET /api/events` SSE (`state` events after any change), read by the page with `fetch` and a stream reader so it sends the token header like every other call (`EventSource` cannot set headers); `POST /api/runs` `{project, task_ref}`; `POST /api/runs/<id>/stop`; `POST /api/runs/<id>/answer` `{text}`; `POST /api/worktrees/<run>/remove`; `POST /api/sessions/<id>/stop` (hand-started session, `claude stop <id>`); P4: `GET /api/laws`, `POST /api/laws` (section 9.3).
+`GET /` static page; `GET /api/state` everything the panels need; `GET /api/tasks/<project>/<ref>` one task with brief and criteria through the adapter's `fetch` (404 for a project not in the config, 502 with the adapter's message when it fails); `GET /api/sessions/<id>/logs` `{id, text}` from `claude logs <id>` (404 unless `<id>` is the `id` of a session in the current list, so request data never reaches the CLI's arguments otherwise; 502 with the CLI's message); `GET /api/events` SSE (`state` events after any change), read by the page with `fetch` and a stream reader so it sends the token header like every other call (`EventSource` cannot set headers); `POST /api/runs` `{project, task_ref}`; `POST /api/runs/<id>/stop`; `POST /api/runs/<id>/answer` `{text}`; `POST /api/worktrees/<run>/remove`; `POST /api/sessions/<id>/stop` (hand-started session, `claude stop <id>`); P4: `GET /api/laws`, `POST /api/laws` (section 9.3).
 
 ### 9.2 Security
 

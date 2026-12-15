@@ -44,8 +44,11 @@ def alive(pid):
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    with open(f"/proc/{pid}/stat") as f:          # a zombie has exited
-        return f.read().split(") ")[1][0] != "Z"
+    try:
+        with open(f"/proc/{pid}/stat") as f:      # a zombie has exited
+            return f.read().split(") ")[1][0] != "Z"
+    except FileNotFoundError:                     # reaped between the signal and the read
+        return False
 
 
 class TempDirTest(unittest.TestCase):
@@ -139,42 +142,50 @@ class Tracker(TempDirTest):
         return [path], record
 
     def test_list(self):
-        command, record = self.fake(json.dumps({"tasks": [TASK]}))
-        tasks = tracker.list_tasks(command, "P", "ready")
-        self.assertEqual(load(record), {"op": "list", "project": "P", "state": "ready"})
-        self.assertEqual(tasks[0].key, "EX-1")
-        self.assertEqual(tasks[0].criteria, ("AC1 one",))
+        command, record = self.fake(json.dumps({"tasks": {"ready": [TASK], "in_review": []}}))
+        tasks = tracker.list_tasks(command, "P", ("ready", "in_review"))
+        self.assertEqual(load(record), {"op": "list", "project": "P", "states": ["ready", "in_review"]})
+        self.assertEqual(tasks["ready"][0].key, "EX-1")
+        self.assertEqual(tasks["ready"][0].criteria, ("AC1 one",))
+        self.assertEqual(tasks["in_review"], [])
+
+    def test_fetch(self):
+        command, record = self.fake(json.dumps(TASK))
+        self.assertEqual(tracker.fetch_task(command, "P", "r1").brief, "Do one.")
+        self.assertEqual(load(record), {"op": "fetch", "project": "P", "ref": "r1"})
 
     def test_list_without_brief_and_criteria(self):
         # design 6.3: a list response may leave out brief and criteria
         slim = {k: v for k, v in TASK.items() if k not in ("brief", "criteria")}
-        command, _ = self.fake(json.dumps({"tasks": [slim]}))
-        task = tracker.list_tasks(command, "P", "ready")[0]
+        command, _ = self.fake(json.dumps({"tasks": {"ready": [slim]}}))
+        task = tracker.list_tasks(command, "P", ["ready"])["ready"][0]
         self.assertEqual((task.brief, task.criteria), ("", ()))
 
     def test_invalid_task(self):
         for bad in ({**TASK, "criteria": "AC1"}, {**TASK, "plan_approved": "yes"}, {**TASK, "kind": 3},
                     {k: v for k, v in TASK.items() if k != "url"}, "not a task"):
             with self.subTest(bad=bad):
-                command, _ = self.fake(json.dumps({"tasks": [bad]}))
+                command, _ = self.fake(json.dumps({"tasks": {"ready": [bad]}}))
                 with self.assertRaisesRegex(tracker.TrackerError, "invalid task"):
-                    tracker.list_tasks(command, "P", "ready")
+                    tracker.list_tasks(command, "P", ["ready"])
 
     def test_exit_code(self):
         command, _ = self.fake("", code=1)
         with self.assertRaisesRegex(tracker.TrackerError, "exit 1: tracker said no"):
-            tracker.list_tasks(command, "P", "ready")
+            tracker.list_tasks(command, "P", ["ready"])
 
     def test_not_json(self):
-        for out in ("nope", "[]", json.dumps({"tasks": "x"})):
+        for out in ("nope", "[]", json.dumps({"tasks": "x"}), json.dumps({"tasks": [TASK]}),
+                    json.dumps({"tasks": {"in_review": []}}), json.dumps({"tasks": {"ready": {}}})):
             with self.subTest(out=out):
                 command, _ = self.fake(out)
                 with self.assertRaises(tracker.TrackerError):
-                    tracker.list_tasks(command, "P", "ready")
+                    tracker.list_tasks(command, "P", ["ready"])
 
     def test_unknown_state(self):
-        with self.assertRaises(ValueError):
-            tracker.list_tasks(["true"], "P", "done")
+        for states in (["done"], [], ["ready", "closed"]):
+            with self.subTest(states=states), self.assertRaises(ValueError):
+                tracker.list_tasks(["true"], "P", states)
 
 
 class ClaudeSessions(TempDirTest):
@@ -207,6 +218,16 @@ class ClaudeSessions(TempDirTest):
         for data in ({"agents": []}, [{"kind": "background"}]):
             with self.subTest(data=data), self.assertRaises(claude.ClaudeError):
                 claude.parse_hand_sessions(data)
+
+
+class TerminalText(unittest.TestCase):
+    def test_strip(self):
+        raw = ("\x1b[2J\x1b[H\x1b]0;title\x07\x1b(Bhello \x1b[1;32mgreen\x1b[0m\r\n"
+               "progress 10%\rprogress 100%\n\x07bell\x1b=x\x1b]8;;https://a\x1b\\link\x1b]8;;\x1b\\ \x1b7\x1b8end")
+        self.assertEqual(claude.strip_terminal(raw), "hello green\nprogress 100%\nbellxlink end")
+
+    def test_plain_text_unchanged(self):
+        self.assertEqual(claude.strip_terminal("a\tb\nc"), "a\tb\nc")
 
 
 class ClaudeSnapshot(TempDirTest):

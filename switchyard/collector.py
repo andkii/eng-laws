@@ -13,8 +13,10 @@ from dataclasses import asdict
 from . import githost, tracker
 from .drivers import claude, codex
 
-# Seconds from the start of one refresh of a source to the start of the next. Sessions and the snapshot file are cheap local reads; tracker and gh calls go
-# over the network; a Codex probe starts `codex app-server`.
+# Seconds from the start of one refresh of a source to the start of the next. Sessions and the snapshot file
+# are cheap local reads; a Codex probe starts `codex app-server`. Tasks: one tracker `list` per project per
+# refresh; the Plane adapter spends 3 requests plus one per 100 work items on it, against Plane's default limit
+# of 60 requests a minute per API key (API_KEY_RATE_LIMIT), which the owner's other tools share.
 INTERVALS = {"hand_sessions": 10, "claude_usage": 10, "tasks": 60, "prs": 60, "codex_usage": 300}
 # Readings a failed refresh must not leave on the page: a failed probe is an unknown reading (design D11).
 CLEARED_ON_ERROR = {"claude_usage", "codex_usage"}
@@ -68,8 +70,8 @@ class Collector:
         for project in self.config.projects:
             command = self.config.trackers[project.tracker]
             try:
-                out[project.id] = {state: [asdict(t) for t in tracker.list_tasks(command, project.tracker_project, state)]
-                                   for state in tracker.STATES}
+                by_state = tracker.list_tasks(command, project.tracker_project, tracker.STATES)
+                out[project.id] = {state: [asdict(t) for t in tasks] for state, tasks in by_state.items()}
             except Exception as err:
                 log(f"tasks for {project.id}: {describe(err)}")
                 out[project.id] = {"error": describe(err)}

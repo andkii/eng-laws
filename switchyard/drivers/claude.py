@@ -3,11 +3,17 @@
 Shapes read from Claude Code 2.1.347 (docs/research/agent-orchestrators.md section 1.3 and section 7).
 """
 import json
+import re
 import subprocess
 
 from ..model import HandSession, UsageReading
 
 WINDOWS = ("five_hour", "seven_day")
+# ECMA-48 escape sequences, in this order: OSC (ESC ] ... BEL or ESC \), CSI (ESC [ parameters, intermediates,
+# final byte), nF (ESC, intermediates 0x20-0x2F, final 0x30-0x7E; e.g. charset designation ESC ( B), and the
+# two-byte Fp, Fe and Fs escapes (ESC, final 0x30-0x7E).
+TERMINAL_ESCAPES = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[0-~]")
+CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 class ClaudeError(RuntimeError):
@@ -43,6 +49,33 @@ def hand_sessions(command="claude", timeout=30):
         return parse_hand_sessions(json.loads(proc.stdout))
     except ValueError as err:
         raise ClaudeError(f"claude agents: output is not JSON: {err}") from None
+
+
+def strip_terminal(text):
+    """Plain text from raw terminal output: escapes removed, and within a line only the text after its last
+    carriage return kept, as a terminal would show it."""
+    lines = []
+    for line in TERMINAL_ESCAPES.sub("", text).split("\n"):
+        line = line.rstrip("\r").rsplit("\r", 1)[-1]
+        lines.append(CONTROL_CHARS.sub("", line))
+    return "\n".join(lines)
+
+
+def session_logs(session_id, command="claude", timeout=30):
+    """Recent terminal output of a background session (`claude logs <id>`), as plain text. The CLI reads it
+    from the background-session daemon, so it fails for a session whose process is gone."""
+    try:
+        # Bytes, not text=True: text mode turns every carriage return into a newline (subprocess
+        # _translate_newlines), and strip_terminal needs them to drop overwritten progress lines.
+        proc = subprocess.run([command, "logs", session_id], capture_output=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise ClaudeError(f"claude logs: {err}") from None
+    stdout = proc.stdout.decode("utf-8", "replace")
+    if proc.returncode != 0:
+        message = (proc.stderr.decode("utf-8", "replace").strip() or stdout.strip())[-300:]
+        raise ClaudeError(f"claude logs: exit {proc.returncode}: {strip_terminal(message)}")
+    return strip_terminal(stdout)
 
 
 def read_statusline_snapshot(path):
