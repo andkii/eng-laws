@@ -8,14 +8,42 @@
 <script src="/app.js" defer></script>
 </head>
 <body>
-<header><h1>Switchyard</h1><span id="status">connecting</span></header>
-<div id="errors"></div>
-<main>
-<section id="needs"><h2>Needs you</h2><div class="body"></div></section>
-<section id="usage"><h2>Usage</h2><div class="body"></div></section>
-<section id="sessions"><h2>Hand-started sessions</h2><div class="body"></div></section>
-<section id="prs"><h2>Open pull requests</h2><div class="body"></div></section>
-<section id="tasks"><h2>Tasks</h2><div class="body"></div></section>
+<header class="top">
+  <div class="bar">
+    <h1>Switchyard</h1>
+    <span id="status" class="status">connecting</span>
+    <nav id="filter" class="filter" aria-label="Project"></nav>
+    <div id="usage" class="usage" aria-label="Plan usage"></div>
+  </div>
+  <div class="line">
+    <ol id="track" class="track" aria-label="Work in flight"></ol>
+    <div id="signals" class="signals"></div>
+  </div>
+  <div id="errors" class="errors"></div>
+</header>
+<main class="board">
+  <section class="col" aria-labelledby="h-needs">
+    <h2 id="h-needs">Needs you <b id="n-needs"></b></h2>
+    <div id="needs"></div>
+    <h2>Sessions <b id="n-sessions"></b></h2>
+    <div id="sessions"></div>
+  </section>
+  <section class="col" aria-labelledby="h-prs">
+    <h2 id="h-prs">Pull requests <b id="n-prs"></b></h2>
+    <div id="prs"></div>
+  </section>
+  <section class="col col-tasks" aria-labelledby="h-tasks">
+    <h2 id="h-tasks">Tasks <b id="n-tasks"></b></h2>
+    <div id="tasks"></div>
+  </section>
 </main>
+<aside id="drawer" class="drawer" hidden aria-labelledby="drawer-title">
+  <div class="drawer-head">
+    <h2 id="drawer-title"></h2>
+    <button id="drawer-reload" type="button">Reload</button>
+    <button id="drawer-close" type="button">Close</button>
+  </div>
+  <div id="drawer-body" class="drawer-body"></div>
+</aside>
 </body>
 </html>

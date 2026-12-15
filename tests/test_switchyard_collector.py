@@ -190,7 +190,7 @@ class DefaultSources(unittest.TestCase):
                 "criteria": ["c"], "plan_approved": False}
         with open(script, "w") as f:
             f.write("import json, sys\nreq = json.load(sys.stdin)\n"
-                    f"print(json.dumps({{'tasks': [dict({task!r}, state=req['state'])]}}))\n")
+                    f"print(json.dumps({{'tasks': {{s: [dict({task!r}, state=s)] for s in req['states']}}}}))\n")
         c = collector.Collector(make_config(self.tmp.name, [sys.executable, script]))
         c.run_source("tasks")
         tasks = c.state()[1]["tasks"]["ex"]

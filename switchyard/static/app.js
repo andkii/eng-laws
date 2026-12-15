@@ -1,137 +1,235 @@
-// Switchyard dashboard (P1, read-only). Data from /api/events, read with fetch so the token header is sent.
+// Switchyard dashboard. State arrives on /api/events, read with fetch so the token header is sent.
 // Every value from a tracker, gh or a CLI is inserted as text, never as HTML.
 "use strict";
 
 const TOKEN_KEY = "switchyard-token";
+const FILTER_KEY = "switchyard-project";
 const TOKEN_HEADER = "X-Switchyard-Token";
 const RETRY_MS = 5000;
 const SILENCE_MS = 45000;          // the server sends at least a keepalive every 15 s
-const DONE_STATES = new Set(["done", "stopped"]);
+const ENDED = new Set(["done", "stopped", "failed"]);
+const TASK_STATES = [["ready", "Ready"], ["in_progress", "In progress"], ["in_review", "In review"]];
+const WINDOW_LABEL = {five_hour: "5h", seven_day: "7d"};
+const OTHER = "other";             // sessions outside every configured project
 
 let token = null;
 let last = null;                   // last state received
 let clockOffset = 0;               // server time minus local time, seconds
+let filter = sessionStorage.getItem(FILTER_KEY) || "";
+let drawerLoad = null;             // reloads what the drawer shows
+let drawerSeq = 0;                 // only the latest load may fill the drawer
+const openFolds = new Set();       // folds the owner opened, kept open across re-renders
+
+// --- helpers -------------------------------------------------------------------------------------------
 
 function el(tag, attrs, ...children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
-    if (v == null) continue;
-    if (k === "class") e.className = v; else e.setAttribute(k, v);
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
   }
-  for (const c of children.flat()) if (c != null) e.append(c instanceof Node ? c : String(c));
+  for (const c of children.flat()) if (c != null && c !== false) e.append(c instanceof Node ? c : String(c));
   return e;
 }
 
-function link(url, text) {
-  return /^https?:\/\//.test(url || "") ? el("a", {href: url, target: "_blank", rel: "noopener"}, text) : text;
+function link(url, text, cls) {
+  return /^https?:\/\//.test(url || "") ? el("a", {href: url, target: "_blank", rel: "noopener", class: cls}, text)
+                                       : el("span", {class: cls}, text);
 }
 
-function now() { return Date.now() / 1000 + clockOffset; }
+const lamp = (kind, title) => el("span", {class: "lamp " + kind, title, "aria-label": title});
+const now = () => Date.now() / 1000 + clockOffset;
 
 function ago(seconds) {
   const s = Math.max(0, Math.round(seconds));
-  if (s < 90) return s + " s";
-  if (s < 5400) return Math.round(s / 60) + " min";
-  if (s < 172800) return Math.round(s / 3600) + " h";
-  return Math.round(s / 86400) + " d";
+  if (s < 90) return s + "s";
+  if (s < 5400) return Math.round(s / 60) + "m";
+  if (s < 172800) return Math.round(s / 3600) + "h";
+  return Math.round(s / 86400) + "d";
 }
 
-function table(headers, rows) {
-  if (!rows.length) return el("div", {class: "empty"}, "none");
-  return el("table", null, el("tr", null, headers.map(h => el("th", null, h))),
-            rows.map(r => el("tr", null, r.map(c => el("td", null, c)))));
+function row(lampNode, main, side, cls) {
+  const items = [side].flat().filter(x => x != null && x !== "").map(x => x instanceof Node ? x : el("span", null, x));
+  return el("div", {class: "row" + (cls ? " " + cls : "")}, lampNode || el("span"), el("div", {class: "main"}, main),
+            el("div", {class: "side"}, items));
 }
 
-function fill(id, ...children) {
-  const body = document.querySelector("#" + id + " .body");
-  body.replaceChildren(...children.flat());
+const empty = text => el("div", {class: "empty"}, text);
+
+// A folded list that always shows its count. `key` names it across re-renders.
+function fold(key, summary, rows) {
+  const d = el("details", {open: openFolds.has(key)}, el("summary", null, summary), rows);
+  d.addEventListener("toggle", () => { if (d.open) openFolds.add(key); else openFolds.delete(key); });
+  return d;
+}
+const show = project => !filter || project === filter;
+
+async function api(path) {
+  const res = await fetch(path, {headers: {[TOKEN_HEADER]: token}, cache: "no-store"});
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || "HTTP " + res.status);
+  return body;
 }
 
-function projectName(id) { return id || "other"; }
+// --- sessions: live means the process exists (status is given only then, per the agent-view docs) --------
 
-function sessionLabel(s) { return s.name || s.session_id.slice(0, 8); }
+const live = s => s.status != null;
+const needsYou = s => live(s) && (s.state === "blocked" || s.status === "waiting");
+const ended = s => !live(s) && ENDED.has(s.state);
+const notRunning = s => !live(s) && !ENDED.has(s.state);   // its last state says blocked or working, but no process
 
+function sessionLamp(s) {
+  if (!live(s)) return lamp("stale", "not running");
+  if (needsYou(s)) return lamp("red", "needs you");
+  if (s.status === "busy") return lamp("green", "busy");
+  return lamp("", s.status);
+}
+
+// The lamp says live or not; the text says what the session is doing or waiting for.
 function sessionState(s) {
-  return [s.state, s.status, s.waiting_for && "waiting for " + s.waiting_for].filter(Boolean).join(", ");
+  if (needsYou(s)) return s.waiting_for || s.state;
+  return live(s) ? s.status : s.state;
 }
 
-function sessionCommand(s) {
-  return s.id ? el("code", null, "claude attach " + s.id) : el("span", {class: "muted"}, "interactive");
+function copyAttach(button, id) {
+  const command = "claude attach " + id;
+  navigator.clipboard.writeText(command).then(
+    () => { button.textContent = "copied"; setTimeout(() => { button.textContent = id; }, 1200); },
+    () => { button.title = command; });
 }
+
+function sessionRow(s) {
+  const side = [el("span", null, sessionState(s)), ago(now() - s.started_at / 1000)];
+  if (s.id) {
+    side.push(el("button", {type: "button", title: "Copy claude attach " + s.id,
+                            onclick: e => copyAttach(e.currentTarget, s.id)}, el("code", null, s.id)));
+    if (live(s)) side.push(el("button", {type: "button", onclick: () => openLogs(s)}, "Logs"));
+  }
+  return row(sessionLamp(s), [s.name || s.session_id.slice(0, 8), " ", el("span", {class: "tag"}, s.project || OTHER)],
+             side);
+}
+
+// --- panels ----------------------------------------------------------------------------------------------
+
+function sessionsShown(st) { return st.hand_sessions.filter(s => show(s.project || OTHER)); }
 
 function renderNeeds(st) {
-  const blocked = st.hand_sessions.filter(s => s.state === "blocked");
-  fill("needs", table(["session", "project", "state", "started", "attach"],
-    blocked.map(s => [sessionLabel(s), projectName(s.project), sessionState(s), ago(now() - s.started_at / 1000) + " ago",
-                      sessionCommand(s)])));
+  const sessions = sessionsShown(st);
+  const needs = sessions.filter(needsYou);
+  const stale = sessions.filter(notRunning);
+  document.getElementById("n-needs").textContent = needs.length;
+  document.getElementById("needs").replaceChildren(
+    ...(needs.length ? needs.map(sessionRow) : [empty("Nothing is waiting for you.")]),
+    ...(stale.length ? [fold("not-running", stale.length + " not running", stale.map(sessionRow))] : []));
+}
+
+function renderSessions(st) {
+  const sessions = sessionsShown(st);
+  const active = sessions.filter(s => live(s) && !needsYou(s));
+  active.sort((a, b) => b.started_at - a.started_at);
+  const endedByProject = [...st.projects.map(p => p.id), OTHER].map(id => [id, sessions.filter(s => ended(s) && (s.project || OTHER) === id)])
+    .filter(([, list]) => list.length)
+    .map(([id, list]) => fold("ended:" + id, `${list.length} ended in ${id}`, list.map(sessionRow)));
+  document.getElementById("n-sessions").textContent = active.length;
+  document.getElementById("sessions").replaceChildren(
+    ...(active.length ? active.map(sessionRow) : [empty("No running sessions.")]), ...endedByProject);
+}
+
+const CHECK_LAMP = {passing: ["green", "checks passing"], failing: ["red", "checks failing"],
+                    pending: ["amber", "checks running"], none: ["", "no checks"]};
+const REVIEW = {APPROVED: "approved", CHANGES_REQUESTED: "changes", REVIEW_REQUIRED: "review"};
+
+function renderPrs(st) {
+  const out = [];
+  let total = 0;
+  for (const p of st.projects.filter(p => show(p.id))) {
+    const prs = st.prs[p.id];
+    if (prs === undefined) { out.push(el("h3", null, p.id, el("span", {class: "err"}, "loading"))); continue; }
+    if (prs.error) { out.push(el("h3", null, p.id, el("span", {class: "err"}, prs.error))); continue; }
+    total += prs.length;
+    out.push(el("h3", null, p.id, el("span", null, prs.length)));
+    for (const pr of prs) {
+      const [kind, title] = CHECK_LAMP[pr.checks];
+      out.push(row(lamp(kind, title), [link(pr.url, "#" + pr.number, "key"), pr.title],
+                   [REVIEW[pr.review] || "", ago(now() - Date.parse(pr.updated_at) / 1000)], pr.draft ? "draft" : null));
+    }
+  }
+  document.getElementById("n-prs").textContent = total;
+  document.getElementById("prs").replaceChildren(...(out.length ? out : [empty("No projects.")]));
+}
+
+function renderTasks(st) {
+  const out = [];
+  let total = 0;
+  for (const [state, label] of TASK_STATES) {
+    const rows = [];
+    for (const p of st.projects.filter(p => show(p.id))) {
+      const tasks = st.tasks[p.id];
+      if (tasks === undefined) continue;
+      if (tasks.error) { if (state === "ready") out.push(el("h3", null, p.id, el("span", {class: "err"}, tasks.error))); continue; }
+      for (const t of tasks[state]) {
+        rows.push(row(null, [link(t.url, t.key, "key"),
+                             el("a", {href: "#", class: "title", onclick: e => { e.preventDefault(); openTask(p.id, t); }}, t.title)],
+                      t.kind ? el("span", {class: "tag"}, t.kind) : null));
+      }
+    }
+    total += rows.length;
+    out.push(el("h3", null, label, el("span", null, rows.length)), ...(rows.length ? rows : [empty("None.")]));
+  }
+  if (!st.projects.some(p => show(p.id) && st.tasks[p.id] !== undefined)) out.unshift(empty("Loading tasks."));
+  document.getElementById("n-tasks").textContent = total;
+  document.getElementById("tasks").replaceChildren(...out);
+}
+
+// --- header: filter, usage, track, signals ----------------------------------------------------------------
+
+function renderFilter(st) {
+  const ids = st.projects.map(p => p.id);
+  if (st.hand_sessions.some(s => !s.project)) ids.push(OTHER);
+  if (filter && !ids.includes(filter)) filter = "";
+  const chip = (id, text) => el("button", {type: "button", "aria-pressed": String(filter === id),
+    onclick: () => { filter = id; sessionStorage.setItem(FILTER_KEY, id); render(); }}, text);
+  document.getElementById("filter").replaceChildren(chip("", "All"), ...ids.map(id => chip(id, id)));
 }
 
 function renderUsage(st) {
   const lim = st.usage_limits;
-  const rows = st.usage.map(u => {
-    const age = now() - u.observed_at;
-    const over = u.used_pct >= lim.ceiling_pct[u.window];
-    const stale = age > lim.max_age_s;
-    return [u.agent, u.window,
-            el("span", {class: over ? "bad" : "ok"}, u.used_pct + "%" + (over ? " (at ceiling)" : "")),
-            "in " + ago(u.resets_at - now()), u.source,
-            el("span", {class: stale ? "warn" : null}, ago(age) + (stale ? " (stale: counts as unknown)" : ""))];
-  });
-  fill("usage", table(["agent", "window", "used", "resets", "source", "age"], rows));
+  document.getElementById("usage").replaceChildren(...st.usage.map(u => {
+    const ceiling = lim.ceiling_pct[u.window];
+    const stale = now() - u.observed_at > lim.max_age_s;
+    const fill = el("span", {class: "fill"});
+    const tick = el("span", {class: "tick"});
+    fill.style.width = Math.min(100, u.used_pct) + "%";
+    tick.style.left = ceiling + "%";
+    const title = `${u.agent} ${WINDOW_LABEL[u.window]}: ${u.used_pct}% used, ceiling ${ceiling}%, resets in ` +
+                  `${ago(u.resets_at - now())}, ${u.source} ${ago(now() - u.observed_at)} ago` + (stale ? " (stale)" : "");
+    return el("div", {class: "meter" + (u.used_pct >= ceiling ? " over" : "") + (stale ? " stale" : ""), title},
+              el("span", null, u.agent + " " + WINDOW_LABEL[u.window]), el("span", {class: "gauge"}, fill, tick),
+              el("span", {class: "val"}, Math.round(u.used_pct) + "%"), el("span", {class: "sub"}, ago(u.resets_at - now())));
+  }));
 }
 
-function renderSessions(st) {
-  const groups = new Map();
-  for (const s of st.hand_sessions) {
-    const key = projectName(s.project);
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(s);
+function renderTrack(st) {
+  const count = {ready: 0, in_progress: 0, in_review: 0};
+  let prs = 0, failing = 0;
+  for (const p of st.projects.filter(p => show(p.id))) {
+    const tasks = st.tasks[p.id];
+    if (tasks && !tasks.error) for (const s in count) count[s] += tasks[s].length;
+    const list = st.prs[p.id];
+    if (Array.isArray(list)) { prs += list.length; failing += list.filter(pr => pr.checks === "failing").length; }
   }
-  const out = [];
-  for (const [project, list] of [...groups].sort((a, b) => a[0].localeCompare(b[0]))) {
-    const active = list.filter(s => !DONE_STATES.has(s.state));
-    const ended = list.filter(s => DONE_STATES.has(s.state));
-    const row = s => [sessionLabel(s), s.kind, sessionState(s),
-                      ago(now() - s.started_at / 1000), sessionCommand(s)];
-    out.push(el("h3", null, project), table(["session", "kind", "state", "age", "attach"], active.map(row)));
-    if (ended.length) out.push(el("details", null, el("summary", {class: "muted"}, ended.length + " done or stopped"),
-                                  table(["session", "kind", "state", "age", "attach"], ended.map(row))));
-  }
-  fill("sessions", out.length ? out : el("div", {class: "empty"}, "none"));
-}
-
-function checksCell(checks) {
-  const cls = {passing: "ok", failing: "bad", pending: "warn"}[checks];
-  return el("span", {class: cls || "muted"}, checks);
-}
-
-function perProject(st, key, render) {
-  const out = [];
-  for (const p of st.projects) {
-    const value = st[key][p.id];
-    out.push(el("h3", null, p.id));
-    if (value === undefined) out.push(el("div", {class: "empty"}, "not loaded yet"));
-    else if (value.error) out.push(el("div", {class: "bad"}, value.error));
-    else out.push(render(value));
-  }
-  return out;
-}
-
-function renderPrs(st) {
-  fill("prs", perProject(st, "prs", prs => table(["#", "title", "branch", "checks", "review"],
-    prs.map(pr => [link(pr.url, "#" + pr.number), pr.title + (pr.draft ? " (draft)" : ""), el("code", null, pr.branch),
-                   checksCell(pr.checks), pr.review.toLowerCase().replaceAll("_", " ")]))));
-}
-
-function taskList(tasks) {
-  if (!tasks.length) return el("div", {class: "empty"}, "none");
-  return el("ul", null, tasks.map(t => el("li", null, link(t.url, t.key), " ", t.title,
-                                           t.kind ? el("span", {class: "muted"}, " [" + t.kind + "]") : null)));
-}
-
-function renderTasks(st) {
-  fill("tasks", perProject(st, "tasks", byState => el("div", {class: "cols"},
-    ["ready", "in_progress", "in_review"].map(s => el("div", null, el("h3", null, s.replace("_", " ")), taskList(byState[s]))))));
+  const station = (n, label, extra) => el("li", null, el("span", {class: "count"}, n), el("span", {class: "label"}, label), extra);
+  document.getElementById("track").replaceChildren(
+    ...TASK_STATES.map(([s, label]) => station(count[s], label)),
+    station(prs, "Open PRs", failing ? el("span", {class: "bad"}, failing + " failing") : null));
+  const sessions = sessionsShown(st);
+  const signal = (kind, n, label) => el("span", null, lamp(kind, label), el("b", null, n), label);
+  document.getElementById("signals").replaceChildren(
+    signal(sessions.some(needsYou) ? "red" : "", sessions.filter(needsYou).length, "needs you"),
+    signal("green", sessions.filter(s => s.status === "busy").length, "busy"),
+    signal("stale", sessions.filter(notRunning).length, "not running"));
 }
 
 function render() {
@@ -139,13 +237,68 @@ function render() {
   const st = last;
   document.getElementById("errors").replaceChildren(
     ...Object.entries(st.errors).map(([source, msg]) => el("div", null, source + ": " + msg)));
-  renderNeeds(st); renderUsage(st); renderSessions(st); renderPrs(st); renderTasks(st);
+  renderFilter(st); renderUsage(st); renderTrack(st);
+  renderNeeds(st); renderSessions(st); renderPrs(st); renderTasks(st);
 }
+
+// --- drawer ----------------------------------------------------------------------------------------------
+
+function openDrawer(title, load) {
+  const drawer = document.getElementById("drawer");
+  document.getElementById("drawer-title").replaceChildren(title);
+  drawerLoad = load;
+  drawer.hidden = false;
+  document.getElementById("drawer-close").focus();
+  reloadDrawer();
+}
+
+async function reloadDrawer() {
+  const seq = ++drawerSeq;
+  const body = document.getElementById("drawer-body");
+  body.replaceChildren(empty("Loading."));
+  let nodes;
+  try {
+    nodes = [await drawerLoad()].flat();
+  } catch (err) {
+    nodes = [el("div", {class: "bad"}, err.message)];
+  }
+  if (seq === drawerSeq) body.replaceChildren(...nodes);   // a newer load or a close makes this one stale
+}
+
+function closeDrawer() {
+  document.getElementById("drawer").hidden = true;
+  drawerLoad = null;
+  drawerSeq++;
+}
+
+function openTask(projectId, t) {
+  openDrawer(t.key + " " + t.title, async () => {
+    const task = await api(`/api/tasks/${encodeURIComponent(projectId)}/${encodeURIComponent(t.ref)}`);
+    return [
+      el("div", {class: "meta"}, link(task.url, task.key, "key"), task.state, task.kind && "kind " + task.kind,
+         el("span", null, lamp(task.plan_approved ? "green" : "", ""), task.plan_approved ? " plan approved" : " not approved")),
+      el("h3", null, "Brief"), el("p", {class: "brief"}, task.brief || "No brief."),
+      el("h3", null, "Acceptance criteria"),
+      task.criteria.length ? el("ol", null, task.criteria.map(c => el("li", null, c))) : empty("No criteria."),
+    ];
+  });
+}
+
+function openLogs(s) {
+  openDrawer("Logs: " + (s.name || s.id), async () => {
+    const logs = await api(`/api/sessions/${encodeURIComponent(s.id)}/logs`);
+    const pre = el("pre", {class: "log"}, logs.text || "No output.");
+    requestAnimationFrame(() => { if (pre.isConnected) pre.parentNode.scrollTop = pre.parentNode.scrollHeight; });
+    return pre;
+  });
+}
+
+// --- event stream ----------------------------------------------------------------------------------------
 
 function setStatus(text, cls) {
   const s = document.getElementById("status");
   s.textContent = text;
-  s.className = cls || "";
+  s.className = "status " + (cls || "");
 }
 
 function handleBlock(block) {
@@ -159,7 +312,7 @@ function handleBlock(block) {
   last = JSON.parse(data.join("\n"));
   clockOffset = last.server_time - Date.now() / 1000;
   render();
-  setStatus("live, updated " + new Date().toLocaleTimeString(), "live");
+  setStatus("live " + new Date().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"}), "live");
 }
 
 async function stream() {
@@ -204,6 +357,13 @@ function start() {
     history.replaceState(null, "", location.pathname);
   }
   token = sessionStorage.getItem(TOKEN_KEY);
+  document.getElementById("drawer-close").addEventListener("click", closeDrawer);
+  document.getElementById("drawer-reload").addEventListener("click", reloadDrawer);
+  document.addEventListener("keydown", e => { if (e.key === "Escape") closeDrawer(); });
+  // A restarted server prints a new token; opening its URL in the same tab changes only the hash.
+  window.addEventListener("hashchange", () => {
+    if (location.hash.length > 1) { sessionStorage.setItem(TOKEN_KEY, location.hash.slice(1)); location.replace(location.pathname); }
+  });
   if (!token) {
     setStatus("no token: open the URL that switchyard serve printed", "down");
     return;

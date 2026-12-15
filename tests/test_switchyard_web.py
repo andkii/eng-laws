@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import textwrap
 import threading
 import unittest
 
@@ -103,6 +104,91 @@ class Web(unittest.TestCase):
         second = next_event()
         self.assertEqual(json.loads(second[1][len("data: "):])["hand_sessions"][0]["state"], "blocked")
         conn.close()
+
+
+TASK = {"ref": "r1", "key": "EX-1", "title": "One", "url": "https://example.test/EX-1", "state": "Todo",
+        "kind": None, "brief": "Do one.", "criteria": ["AC1 one"], "plan_approved": True}
+
+
+def write_exe(directory, name, body):
+    path = os.path.join(directory, name)
+    with open(path, "w") as f:
+        f.write(f"#!{sys.executable}\n" + textwrap.dedent(body))
+    os.chmod(path, 0o755)
+    return path
+
+
+class Detail(unittest.TestCase):
+    """GET /api/tasks/<project>/<ref> and GET /api/sessions/<id>/logs, with a fake tracker and a fake claude."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        tracker = write_exe(d, "tracker", f"""
+            import json, sys
+            req = json.load(sys.stdin)
+            if req["ref"] != "r1":
+                sys.stderr.write("no such task")
+                sys.exit(1)
+            print(json.dumps({TASK!r}))
+            """)
+        claude = write_exe(d, "claude", """
+            import sys
+            if sys.argv[1:] == ["logs", "live1"]:
+                sys.stdout.write("\\x1b[1mbuilding\\x1b[0m 10%\\rbuilding 100%\\n")
+            else:
+                print("Couldn't read logs for " + sys.argv[2])
+                sys.exit(1)
+            """)
+        cfg = config.parse({
+            "usage": {"ceiling_pct": {"five_hour": 80, "seven_day": 85}, "max_age_s": 900},
+            "agents": {"claude": {"command": claude}},
+            "trackers": {"t": {"command": [tracker]}},
+            "projects": [{"id": "ex", "repo": d, "default_branch": "main", "tracker": "t", "tracker_project": "P"}],
+        })
+        sessions = [{"id": "live1", "status": "busy"}, {"id": "gone1", "state": "blocked"}]
+        c = collector.Collector(cfg, sources={"hand_sessions": lambda: sessions})
+        c.run_source("hand_sessions")
+        self.server = web.Server(0, c, token=TOKEN)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def get(self, path, token=TOKEN):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", path, headers={web.TOKEN_HEADER: token} if token else {})
+        res = conn.getresponse()
+        body = res.read()
+        conn.close()
+        return res.status, (json.loads(body) if res.getheader("Content-Type") == "application/json" else body)
+
+    def test_task(self):
+        status, task = self.get("/api/tasks/ex/r1")
+        self.assertEqual(status, 200)
+        self.assertEqual((task["brief"], task["criteria"]), ("Do one.", ["AC1 one"]))
+
+    def test_task_errors(self):
+        self.assertEqual(self.get("/api/tasks/ex/r1", token=None)[0], 401)
+        self.assertEqual(self.get("/api/tasks/nope/r1"), (404, {"error": "unknown project 'nope'"}))
+        status, body = self.get("/api/tasks/ex/r2")
+        self.assertEqual(status, 502)
+        self.assertIn("no such task", body["error"])
+        self.assertEqual(self.get("/api/tasks/ex")[0], 404)
+
+    def test_logs(self):
+        self.assertEqual(self.get("/api/sessions/live1/logs"), (200, {"id": "live1", "text": "building 100%\n"}))
+
+    def test_logs_errors(self):
+        self.assertEqual(self.get("/api/sessions/live1/logs", token=None)[0], 401)
+        self.assertEqual(self.get("/api/sessions/--help/logs")[0], 404)     # never reaches the CLI's argv
+        self.assertEqual(self.get("/api/sessions/nope/logs")[0], 404)
+        status, body = self.get("/api/sessions/gone1/logs")
+        self.assertEqual(status, 502)
+        self.assertIn("Couldn't read logs for gone1", body["error"])
 
 
 if __name__ == "__main__":

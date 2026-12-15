@@ -46,11 +46,16 @@ def to_task(d):
         raise TrackerError(f"invalid task {d.get('key', d.get('ref')) if isinstance(d, dict) else d!r}: {err}") from None
 
 
-def list_tasks(command, project, state):
-    if state not in STATES:
-        raise ValueError(f"unknown state {state!r}")
-    out = call(command, {"op": "list", "project": project, "state": state})
+def fetch_task(command, project, ref):
+    return to_task(call(command, {"op": "fetch", "project": project, "ref": ref}))
+
+
+def list_tasks(command, project, states):
+    """Tasks of each requested state, from one `list` call: {state: [Task, ...]} (design section 6.3)."""
+    if not states or any(s not in STATES for s in states):
+        raise ValueError(f"states must be a non-empty subset of {STATES}, not {states!r}")
+    out = call(command, {"op": "list", "project": project, "states": list(states)})
     tasks = out.get("tasks")
-    if not isinstance(tasks, list):
-        raise TrackerError("list: response has no tasks list")
-    return [to_task(t) for t in tasks]
+    if not isinstance(tasks, dict) or set(tasks) != set(states) or not all(isinstance(v, list) for v in tasks.values()):
+        raise TrackerError("list: tasks must map each requested state to a list")
+    return {state: [to_task(t) for t in tasks[state]] for state in states}

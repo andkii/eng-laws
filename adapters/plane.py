@@ -203,8 +203,9 @@ def handle(req):
     op = req.get("op")
     if op == "set_state" and req.get("state") not in SETTABLE:
         raise Refused(f"set_state: state {req.get('state')!r} is not one of {SETTABLE}")
-    if op == "list" and req.get("state") not in ("ready",) + SETTABLE:
-        raise Refused(f"list: unknown state {req.get('state')!r}")
+    if op == "list" and (not isinstance(req.get("states"), list) or not req["states"]
+                         or any(s not in ("ready",) + SETTABLE for s in req["states"])):
+        raise Refused(f"list: states must be a non-empty list of ready, in_progress, in_review, not {req.get('states')!r}")
     if op not in ("list", "fetch", "comment", "set_state"):
         raise Refused(f"unknown op {op!r}")
     require_uuid(req, "project")
@@ -217,8 +218,9 @@ def handle(req):
         plane.call("POST", f"{plane.root}/work-items/{req['ref']}/comments/", {"comment_html": text_to_html(req["body"])})
         return {}
     ctx = plane.context()
-    if op == "list":
-        return {"tasks": select(plane.pages(plane.root + "/work-items/"), req["state"], ctx)}
+    if op == "list":       # one read of the project for every requested state (design section 6.3)
+        items = plane.pages(plane.root + "/work-items/")
+        return {"tasks": {state: select(items, state, ctx) for state in req["states"]}}
     if op == "fetch":
         return to_task(plane.call("GET", f"{plane.root}/work-items/{req['ref']}/"), ctx)
     target = state_names()[req["state"]]

@@ -114,7 +114,10 @@ class Refusals(unittest.TestCase):
         project = "acf81054-f4ef-42a4-a5f8-4cb9cda8362b"
         cases = [
             ["not", "an", "object"],
-            {"op": "list", "project": project, "state": "done"},
+            {"op": "list", "project": project, "state": "ready"},
+            {"op": "list", "project": project, "states": []},
+            {"op": "list", "project": project, "states": ["ready", "done"]},
+            {"op": "list", "project": project, "states": "ready"},
             {"op": "fetch", "project": "../members", "ref": project},
             {"op": "set_state", "project": project, "ref": "../../members/x", "state": "in_progress"},
             {"op": "comment", "project": project, "ref": project, "body": None},
