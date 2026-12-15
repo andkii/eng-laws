@@ -416,7 +416,7 @@ Layout rules (SWYD-8), so the page reads at a glance:
 
 ### 9.1 API
 
-`GET /` static page; `GET /api/state` everything the panels need; `GET /api/tasks/<project>/<ref>` one task with brief and criteria through the adapter's `fetch` (404 for a project not in the config, 502 with the adapter's message when it fails); `GET /api/sessions/<id>/logs` `{id, text}` from `claude logs <id>` (404 unless `<id>` is the `id` of a session in the current list, so request data never reaches the CLI's arguments otherwise; 502 with the CLI's message); `GET /api/events` SSE (`state` events after any change), read by the page with `fetch` and a stream reader so it sends the token header like every other call (`EventSource` cannot set headers); `POST /api/runs` `{project, task_ref}`; `POST /api/runs/<id>/stop`; `POST /api/runs/<id>/answer` `{text}`; `POST /api/worktrees/<run>/remove`; `POST /api/sessions/<id>/stop` (hand-started session, `claude stop <id>`); `POST /api/ask` `{text, conversation}` and `ask` events on the event stream (P1.6, section 9.5); `POST /api/pending/<id>/confirm` and `/cancel` (P2, page only, section 9.5); P4: `GET /api/laws`, `POST /api/laws` (section 9.3).
+`GET /` static page; `GET /api/state` everything the panels need; `GET /api/tasks/<project>/<ref>` one task with brief and criteria through the adapter's `fetch` (404 for a project not in the config, 502 with the adapter's message when it fails); `GET /api/sessions/<id>/logs` `{id, text}` from `claude logs <id>` (404 unless `<id>` is the `id` of a session in the current list, so request data never reaches the CLI's arguments otherwise; 502 with the CLI's message); `GET /api/events` SSE (`state` events after any change), read by the page with `fetch` and a stream reader so it sends the token header like every other call (`EventSource` cannot set headers); `POST /api/runs` `{project, task_ref}`; `POST /api/runs/<id>/stop`; `POST /api/runs/<id>/answer` `{text}`; `POST /api/worktrees/<run>/remove`; `POST /api/sessions/<id>/stop` (hand-started session, `claude stop <id>`); `POST /api/ask` `{text, conversation}`, answered with the Ask's events as JSON lines (P1.6, section 9.5); `POST /api/pending/<id>/confirm` and `/cancel` (P2, page only, section 9.5); P4: `GET /api/laws`, `POST /api/laws` (section 9.3).
 
 ### 9.2 Security
 
@@ -438,7 +438,7 @@ Not in v1. The owner already has a terminal on the host; the page gives the exac
 
 The owner asks questions about Switchyard, and later tells it what to do, in plain language: from the page's Ask box, or from any MCP client (for example the owner's own Claude Code session).
 
-**MCP server.** `python3 -m switchyard mcp` speaks MCP over stdio: newline-delimited JSON-RPC on stdin and stdout, logs on stderr only (MCP specification 2026-07-28, transports/stdio). It answers `initialize`, `tools/list` and `tools/call`, and nothing else. It holds no state and reads no file: each tool call is one request to the running `switchyard serve` at `http://127.0.0.1:<port>` with the `X-Switchyard-Token` header. Port and token come from the environment (`SWITCHYARD_URL`, `SWITCHYARD_TOKEN`), or, when both are unset, from the endpoint file of section 9.6 (from P1.7); never from arguments, which other users of the host can read. A failed request becomes a tool result with `isError: true` and the API's error message.
+**MCP server.** `python3 -m switchyard mcp` speaks MCP over stdio: newline-delimited JSON-RPC on stdin and stdout, logs on stderr only (MCP specification 2026-07-28, transports/stdio). It answers `initialize` (echoing the client's `protocolVersion`), `tools/list` and `tools/call`; any other request gets JSON-RPC error -32601, which makes Claude Code 2.1.347 fall back from its `server/discover` to `initialize` (R§7.4). It holds no state and reads no file: each tool call is one request to the running `switchyard serve` at `http://127.0.0.1:<port>` with the `X-Switchyard-Token` header. Port and token come from the environment (`SWITCHYARD_URL`, `SWITCHYARD_TOKEN`), or, when both are unset, from the endpoint file of section 9.6 (from P1.7); never from arguments, which other users of the host can read. A failed request becomes a tool result with `isError: true` and the API's error message.
 
 Tools are data: one registry that `tools/list` and `tools/call` both read, so adding a tool is one entry.
 
@@ -452,6 +452,7 @@ class McpTool:
     path: str             # API path template; arguments fill {placeholders} (URL-quoted), the rest go in the JSON body
     action: bool          # True: changes state, so the API answers with a pending action (below)
     phase: str            # phase that ships it
+    view: Callable[[dict, dict], object] | None = None   # narrows the API's answer with the arguments (for /api/state)
 
 TOOLS: tuple[McpTool, ...]
 ```
@@ -490,10 +491,10 @@ class PendingAction:
 
 Pending actions live in memory: a restart drops them, and the owner asks again.
 
-**Ask box.** A text field in the header. `POST /api/ask` `{text, conversation}` (`conversation` is null for a new question) starts, one at a time, in `state_dir/ask` (an empty directory, so no project instructions load):
+**Ask box.** A text field in the header; the answer and a follow-up field open in the drawer. `POST /api/ask` `{text, conversation}` (`conversation` is null for a new question, else the session id of the previous answer) starts, one at a time, in `state_dir/ask` (an empty directory, so no project instructions load):
 
 ```
-claude -p <text> --output-format stream-json --verbose
+claude -p --output-format stream-json --verbose --include-partial-messages
   --strict-mcp-config --mcp-config '{"mcpServers": {"switchyard": {"command": "python3", "args": ["-m", "switchyard", "mcp"]}}}'
   --tools "" --allowedTools "mcp__switchyard__*"
   --append-system-prompt <text of switchyard/prompts/ask.md>
@@ -501,7 +502,7 @@ claude -p <text> --output-format stream-json --verbose
   (--session-id <new uuid> | --resume <conversation>)
 ```
 
-with `SWITCHYARD_URL` and `SWITCHYARD_TOKEN` in its environment for the MCP server it starts. The answer streams to the page as `ask` events on the event stream and is shown as plain text. `--tools ""` removes every built-in tool, so the session reads Switchyard only through its tools: no files, no shell, no web. `--bare` is not used: it authenticates only with an API key (`claude --help`), and Switchyard runs on the owner's subscription (C1). The usage gate applies: at or over a ceiling the box refuses with the reason. The process is killed after `[ask] seconds`. `prompts/ask.md` says what Switchyard is, names the tools, asks for short answers that cite task keys, PR numbers and session ids, and says that actions only propose.
+with `SWITCHYARD_URL` and `SWITCHYARD_TOKEN` in its environment for the MCP server it starts. The question goes in on stdin, never in the argv, so text such as `--help` is not read as a flag (checked 2026-12-15 on 2.1.347). The response to the POST is the Ask's events as JSON lines: `{"type": "tool", "name"}` for each tool call, `{"type": "text", "text"}` for each `text_delta` stream event, and one `{"type": "done", "conversation", "error"}`; the page shows the text as it arrives, as plain text (`prompts/ask.md` asks for no Markdown). Closing the response (the drawer closes, or a new question replaces it) kills the process; a run whose `result` line lists `permission_denials` is shown as failed, because a denied tool call does not fail the run by itself (R§7.4). `--tools ""` removes every built-in tool, so the session reads Switchyard only through its tools: no files, no shell, no web. `--bare` is not used: it authenticates only with an API key (`claude --help`), and Switchyard runs on the owner's subscription (C1). The usage gate applies: at or over a ceiling the box refuses with the reason. The process is killed after `[ask] seconds`. `prompts/ask.md` says what Switchyard is, names the tools, asks for short answers that cite task keys, PR numbers and session ids, and says that actions only propose.
 
 The same MCP server works outside the page. Until P1.7 the owner gives it the two environment variables, copied from the URL `switchyard serve` prints, and the token changes on every restart. From P1.7 it reads the endpoint file, so one `claude mcp add switchyard -- switchyard mcp` lasts (form from `claude mcp add --help`, Claude Code 2.1.347).
 
@@ -645,6 +646,6 @@ These are initial values, not measurements. The pilot measures of P3 (turns and 
 
 P0 (R§7) settled the Claude print-mode flags, the guard under `-p` when loaded through `--settings`, absolute deny rules, `rate_limit_event` on every run, `--session-id`/`--resume`, the reduced environment, `--model`/`--effort` and the Plane adapter. Still open before P2: how a run that hits the plan limit ends and what `rate_limit_event` says then; why the guard plugin was missing from one session; whether `--settings` can disable a plugin the owner enabled elsewhere (needed for `plugins = { ... = false }`). Not blocking: whether background sessions refresh the status line's `rate_limits`. The gate reads every `-p` run's `rate_limit_event`; the status-line snapshot (D11) is an optional source between runs, and a missing or stale one falls under D11's unknown-reading rule.
 
-Before P1.6 (section 9.5): which MCP protocol version Claude Code 2.1.347 sends in `initialize`, and which versions the server must accept; whether a stdio server started from `--mcp-config` inherits the environment of `claude -p` or needs the config's `env` field; whether `--mcp-config` accepts an inline JSON string together with `--strict-mcp-config` under `-p`; whether `--tools ""` removes the built-in tools and keeps MCP tools; whether `--allowedTools "mcp__switchyard__*"` lets those tools run without a permission prompt under `-p`; which `stream-json` lines carry the answer text and the tool calls.
+P1.6 spikes (R§7.4) settled every section 9.5 item: inline `--mcp-config` with `--strict-mcp-config`, `--tools ""` keeping MCP tools, `--allowedTools` for MCP tools under `-p`, environment inheritance, `initialize` with protocol version `2025-11-25` after an unanswered `server/discover`, and the `stream-json` lines for answer text.
 
 Before P4 (Codex), carried from R§6: `codex exec --json` events and rate limits; `codex exec review` scope; Codex commits in linked worktrees; the guard as a Codex hook.

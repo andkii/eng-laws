@@ -18,6 +18,8 @@ let clockOffset = 0;               // server time minus local time, seconds
 let filter = sessionStorage.getItem(FILTER_KEY) || "";
 let drawerLoad = null;             // reloads what the drawer shows
 let drawerSeq = 0;                 // only the latest load may fill the drawer
+let askAbort = null;               // stops the running Ask when the drawer closes
+let askConversation = null;        // session id of the Ask conversation shown in the drawer
 const openFolds = new Set();       // folds the owner opened, kept open across re-renders
 
 // --- helpers -------------------------------------------------------------------------------------------
@@ -243,11 +245,19 @@ function render() {
 
 // --- drawer ----------------------------------------------------------------------------------------------
 
-function openDrawer(title, load) {
-  const drawer = document.getElementById("drawer");
+// Shows the drawer with a title and stops whatever filled it before.
+function showDrawer(title, reloadable) {
+  stopAsk();
+  drawerSeq++;
+  drawerLoad = null;
   document.getElementById("drawer-title").replaceChildren(title);
+  document.getElementById("drawer-reload").hidden = !reloadable;
+  document.getElementById("drawer").hidden = false;
+}
+
+function openDrawer(title, load) {
+  showDrawer(title, true);
   drawerLoad = load;
-  drawer.hidden = false;
   document.getElementById("drawer-close").focus();
   reloadDrawer();
 }
@@ -269,6 +279,78 @@ function closeDrawer() {
   document.getElementById("drawer").hidden = true;
   drawerLoad = null;
   drawerSeq++;
+  stopAsk();
+}
+
+// --- Ask: a claude -p session that reads Switchyard through its MCP tools (design section 9.5) ------------
+
+function stopAsk() {
+  if (askAbort) askAbort.abort();      // the server kills claude when the response is closed
+  askAbort = null;
+}
+
+function askForm(onAsk) {
+  const input = el("input", {type: "text", maxlength: "4000", autocomplete: "off", placeholder: "Follow-up question",
+                             "aria-label": "Follow-up question"});
+  return el("form", {class: "ask follow", onsubmit: e => {
+    e.preventDefault();
+    if (input.value.trim()) { onAsk(input.value.trim()); input.value = ""; }
+  }}, input);
+}
+
+async function ask(text, followUp) {
+  const drawer = document.getElementById("drawer");
+  const body = document.getElementById("drawer-body");
+  if (!followUp || drawer.hidden || !body.querySelector(".ask-log")) {
+    showDrawer("Ask", false);
+    askConversation = null;
+    body.replaceChildren(el("div", {class: "ask-log"}), askForm(q => ask(q, true)));
+    body.querySelector(".follow input").focus();
+  }
+  stopAsk();
+  const log = body.querySelector(".ask-log");
+  const answer = el("div", {class: "a"});
+  const tools = el("div", {class: "tools"});
+  log.append(el("div", {class: "q"}, text), tools, answer);
+  const abort = new AbortController();
+  askAbort = abort;
+  const used = [];
+  const follow = body.querySelector(".follow input");
+  follow.disabled = true;                // one question at a time; the next one needs this one's conversation id
+  try {
+    const res = await fetch("/api/ask", {method: "POST", cache: "no-store", signal: abort.signal,
+      headers: {[TOKEN_HEADER]: token, "Content-Type": "application/json"},
+      body: JSON.stringify({text, conversation: followUp ? askConversation : null})});
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || "HTTP " + res.status);
+    }
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "";
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const event = JSON.parse(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        if (event.type === "text") answer.append(event.text);
+        else if (event.type === "tool") { used.push(event.name); tools.textContent = "read " + used.join(", "); }
+        else if (event.type === "done") {
+          if (event.conversation) askConversation = event.conversation;
+          if (event.error) answer.append(el("div", {class: "bad"}, event.error));
+        }
+        body.scrollTop = body.scrollHeight;
+      }
+    }
+  } catch (err) {
+    if (err.name !== "AbortError") answer.append(el("div", {class: "bad"}, err.message));
+  } finally {
+    if (askAbort === abort) askAbort = null;
+    follow.disabled = false;
+    if (!document.getElementById("drawer").hidden) follow.focus();
+  }
 }
 
 function openTask(projectId, t) {
@@ -359,6 +441,11 @@ function start() {
   token = sessionStorage.getItem(TOKEN_KEY);
   document.getElementById("drawer-close").addEventListener("click", closeDrawer);
   document.getElementById("drawer-reload").addEventListener("click", reloadDrawer);
+  document.getElementById("ask-form").addEventListener("submit", e => {
+    e.preventDefault();
+    const input = document.getElementById("ask-input");
+    if (input.value.trim()) { ask(input.value.trim(), false); input.value = ""; }
+  });
   document.addEventListener("keydown", e => { if (e.key === "Escape") closeDrawer(); });
   // A restarted server prints a new token; opening its URL in the same tab changes only the hash.
   window.addEventListener("hashchange", () => {
