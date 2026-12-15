@@ -151,12 +151,6 @@ class McpProtocol(unittest.TestCase):
         self.assertEqual([(r["id"], "error" in r) for r in replies], [(3, True), (4, False)])
         self.assertEqual(replies[0]["error"]["code"], -32603)
 
-    def test_missing_environment_is_a_tool_error(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            res = mcp.call_tool(mcp.TOOLS[0], {})
-        self.assertTrue(res["isError"])
-        self.assertIn("SWITCHYARD_URL", res["content"][0]["text"])
-
 
 class McpTools(Fixture):
     def call(self, name, **args):

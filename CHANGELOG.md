@@ -13,6 +13,7 @@ No change to the laws, hooks or agents.
 - Design and research docs (`docs/designs/switchyard.md`, `docs/research/agent-orchestrators.md`).
 - P0: spike results and the Plane tracker adapter (`adapters/plane.py`).
 - P1, P1.5: read-only dashboard (`python3 -m switchyard serve`): sessions, tasks, PRs and usage on one screen, task drawer, session log tails.
+- P1.7: install as a command (`pyproject.toml`, `pipx install`), `switchyard init`, `switchyard doctor`, `switchyard service install`. The token is stable: it is kept in `<state_dir>/endpoint` (mode 0600) and remembered by the page, so `http://127.0.0.1:<port>/` works after a restart. `switchyard mcp` finds the server through that file. The Plane adapter moved to `switchyard/adapters/plane.py` (run with `python3 -m switchyard.adapters.plane`); a config that names `adapters/plane.py` needs the new command.
 - P1.6: MCP server with read tools (`python3 -m switchyard mcp`) and the Ask box (`POST /api/ask`). Review fixes: a page that closes or replaces a question stops its `claude` at once instead of holding the Ask slot; a `claude` that exits early or a `state_dir` that cannot be created comes back as an error, not an empty answer; malformed `tools/call` params no longer end the MCP server.
 
 ## 0.1.5

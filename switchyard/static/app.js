@@ -2,7 +2,7 @@
 // Every value from a tracker, gh or a CLI is inserted as text, never as HTML.
 "use strict";
 
-const TOKEN_KEY = "switchyard-token";
+const TOKEN_KEY = "switchyard-token";   // localStorage: the token is stable across restarts (design 9.2)
 const FILTER_KEY = "switchyard-project";
 const TOKEN_HEADER = "X-Switchyard-Token";
 const RETRY_MS = 5000;
@@ -412,6 +412,7 @@ async function stream() {
     try {
       const res = await fetch("/api/events", {headers: {[TOKEN_HEADER]: token}, cache: "no-store", signal: abort.signal});
       if (res.status === 401) {
+        localStorage.removeItem(TOKEN_KEY);     // rotated: only the printed URL can give the new one
         setStatus("token rejected: open the URL that switchyard serve printed", "down");
         return;
       }
@@ -442,10 +443,10 @@ async function stream() {
 function start() {
   const fromHash = location.hash.slice(1);
   if (fromHash) {
-    sessionStorage.setItem(TOKEN_KEY, fromHash);
+    localStorage.setItem(TOKEN_KEY, fromHash);
     history.replaceState(null, "", location.pathname);
   }
-  token = sessionStorage.getItem(TOKEN_KEY);
+  token = localStorage.getItem(TOKEN_KEY);
   document.getElementById("drawer-close").addEventListener("click", closeDrawer);
   document.getElementById("drawer-reload").addEventListener("click", reloadDrawer);
   document.getElementById("ask-form").addEventListener("submit", e => {
@@ -454,9 +455,9 @@ function start() {
     if (input.value.trim()) { ask(input.value.trim(), false); input.value = ""; }
   });
   document.addEventListener("keydown", e => { if (e.key === "Escape") closeDrawer(); });
-  // A restarted server prints a new token; opening its URL in the same tab changes only the hash.
+  // A rotated token: opening the new URL in the same tab changes only the hash.
   window.addEventListener("hashchange", () => {
-    if (location.hash.length > 1) { sessionStorage.setItem(TOKEN_KEY, location.hash.slice(1)); location.replace(location.pathname); }
+    if (location.hash.length > 1) { localStorage.setItem(TOKEN_KEY, location.hash.slice(1)); location.replace(location.pathname); }
   });
   if (!token) {
     setStatus("no token: open the URL that switchyard serve printed", "down");

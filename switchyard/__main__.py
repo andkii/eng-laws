@@ -1,9 +1,9 @@
-"""python3 -m switchyard serve --config <file> | mcp"""
+"""switchyard serve | mcp | init | doctor | service install   (design section 9.6)"""
 import argparse
 import sys
 
 from . import config as config_module
-from . import mcp
+from . import doctor, init, mcp, service
 from .collector import Collector
 from .web import serve
 
@@ -11,13 +11,27 @@ from .web import serve
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="switchyard")
     commands = parser.add_subparsers(dest="command", required=True)
-    serve_parser = commands.add_parser("serve", help="run the dashboard on 127.0.0.1")
-    serve_parser.add_argument("--config", required=True, help="path of switchyard.toml")
-    commands.add_parser("mcp", help="MCP server on stdio for a running serve (SWITCHYARD_URL, SWITCHYARD_TOKEN)")
+    config_help = f"path of switchyard.toml (default {config_module.DEFAULT_PATH})"
+    for name, text in (("serve", "run the dashboard on 127.0.0.1"),
+                       ("mcp", "MCP server on stdio for a running serve"),
+                       ("init", "write a new config from a few questions"),
+                       ("doctor", "check what Switchyard needs, one line each")):
+        commands.add_parser(name, help=text).add_argument("--config", default=config_module.DEFAULT_PATH, help=config_help)
+    service_parser = commands.add_parser("service", help="write a systemd user service (action: install)")
+    service_parser.add_argument("action", choices=["install"])
+    service_parser.add_argument("--config", default=config_module.DEFAULT_PATH, help=config_help)
     args = parser.parse_args(argv)
+
     if args.command == "mcp":
+        mcp.config_path = args.config
         mcp.main()
         return 0
+    if args.command == "init":
+        return init.run(args.config)
+    if args.command == "doctor":
+        return doctor.run(args.config)
+    if args.command == "service":
+        return service.install(args.config)
     try:
         config = config_module.load(args.config)
     except config_module.ConfigError as err:

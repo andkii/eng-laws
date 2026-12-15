@@ -13,6 +13,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..")
 CONFIG = """
 [server]
 port = {port}
+state_dir = "{repo}/state"
 [usage]
 ceiling_pct = {{ five_hour = 80, seven_day = 85 }}
 max_age_s = 900

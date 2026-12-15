@@ -20,6 +20,7 @@ SECTIONS = {
     "laws": {"repo", "file"},                                                            # P4
     "ask": {"model", "max_turns", "seconds"},
 }
+DEFAULT_PATH = os.path.expanduser("~/.config/switchyard/switchyard.toml")
 ASK_DEFAULTS = {"model": "sonnet", "max_turns": 15, "seconds": 180}    # section 6.1
 AGENT_KEYS = {"command", "roles", "guard_plugin", "plugins"}
 TRACKER_KEYS = {"command"}

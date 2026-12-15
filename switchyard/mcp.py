@@ -1,7 +1,8 @@
 """Switchyard's MCP server: `python3 -m switchyard mcp`, stdio, standard library only. Design section 9.5.
 
 A thin client of the running `switchyard serve`: every tool is one GET to its HTTP API, with the URL and token
-from SWITCHYARD_URL and SWITCHYARD_TOKEN. Messages are newline-delimited JSON-RPC on stdin and stdout; logs go
+from SWITCHYARD_URL and SWITCHYARD_TOKEN, or, when both are unset, from the endpoint file in the config's
+state_dir (section 9.6), read again on each call. Messages are newline-delimited JSON-RPC on stdin and stdout; logs go
 to stderr only (MCP specification 2026-07-28, transports/stdio). Claude Code 2.1.347 first sends
 `server/discover`; the -32601 answer makes it fall back to `initialize` (research R§7.4).
 """
@@ -14,9 +15,13 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Literal
 
+from . import config as config_module
+from . import endpoint
+
 SERVER_INFO = {"name": "switchyard", "version": "0.1"}
 SHIPPED_PHASES = {"P1.6"}
 TIMEOUT_S = 60                     # longer than `claude logs` (30 s) and a tracker fetch
+config_path = config_module.DEFAULT_PATH       # set by main(); locates the endpoint file
 
 
 class ApiError(RuntimeError):
@@ -127,10 +132,25 @@ def shipped():
     return [t for t in TOOLS if t.phase in SHIPPED_PHASES]
 
 
-def api_get(path):
+def locate():
+    """URL and token of the running serve: the environment (the Ask box sets it), else the endpoint file."""
     url, token = os.environ.get("SWITCHYARD_URL"), os.environ.get("SWITCHYARD_TOKEN")
-    if not url or not token:
-        raise ApiError("SWITCHYARD_URL and SWITCHYARD_TOKEN must be set (switchyard serve sets them for the Ask box)")
+    if url and token:
+        return url, token
+    if url or token:
+        raise ApiError("set both SWITCHYARD_URL and SWITCHYARD_TOKEN, or neither to use the endpoint file")
+    try:
+        state_dir = config_module.load(config_path).server.state_dir
+    except config_module.ConfigError as err:
+        raise ApiError(f"cannot find switchyard serve: invalid config: {err}") from None
+    kept = endpoint.read(state_dir)
+    if not kept:
+        raise ApiError(f"no endpoint file at {endpoint.path(state_dir)}: start switchyard serve")
+    return kept["url"], kept["token"]
+
+
+def api_get(path):
+    url, token = locate()
     req = urllib.request.Request(url.rstrip("/") + path, headers={"X-Switchyard-Token": token})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_S) as res:
@@ -143,6 +163,8 @@ def api_get(path):
                 message = None
         raise ApiError(f"HTTP {err.code}: {message or err.reason}") from None
     except (OSError, ValueError) as err:
+        if isinstance(getattr(err, "reason", err), ConnectionRefusedError):
+            raise ApiError(f"switchyard serve is not running at {url}") from None
         raise ApiError(f"switchyard serve did not answer at {url}: {err}") from None
 
 

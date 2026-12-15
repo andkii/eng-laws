@@ -17,7 +17,7 @@ import uuid
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import tracker
+from . import endpoint, tracker
 from .ask import Asker
 from .drivers import claude
 
@@ -247,10 +247,11 @@ class Server(ThreadingHTTPServer):
 
 
 def serve(config, collector):
-    server = Server(config.server.port, collector)
+    server = Server(config.server.port, collector, endpoint.token(config.server.state_dir))
     port = server.server_address[1]
+    endpoint.write(config.server.state_dir, f"http://127.0.0.1:{port}", server.token)
     print(f"switchyard listening on 127.0.0.1:{port}", flush=True)
-    print(f"open: http://127.0.0.1:{port}/#{server.token}", flush=True)
+    print(f"open: http://127.0.0.1:{port}/#{server.token}  (once per browser; then http://127.0.0.1:{port}/)", flush=True)
     print(f"remote: ssh -L {port}:127.0.0.1:{port} <this host>, then open the URL above", flush=True)
     collector.start()
     try:

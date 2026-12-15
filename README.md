@@ -102,24 +102,23 @@ Not verified: whether the guard in this repository can be registered as a Codex 
 
 Switchyard (`switchyard/`) is a local dashboard and, from P2, orchestrator for Claude Code and Codex sessions that work on tracker tasks. It uses the standard library only and runs on subscriptions; it never reads, stores or relays a Claude or Codex login. Design: `docs/designs/switchyard.md`; evidence: `docs/research/agent-orchestrators.md`.
 
-**Shipped (P0 to P1.6).** One page, read only: sessions, tracker tasks, open PRs and usage against the ceilings, with a project filter, a task drawer and session log tails. An Ask box answers questions about that state, and `python3 -m switchyard mcp` gives any MCP client the same read tools. Switchyard does not start agents yet: runs from the page come in P2, and install as a command and user service in P1.7.
+**Shipped (P0 to P1.7).** One page, read only: sessions, tracker tasks, open PRs and usage against the ceilings, with a project filter, a task drawer and session log tails. An Ask box answers questions about that state, and `switchyard mcp` gives any MCP client the same read tools. Switchyard does not start agents yet: runs from the page come in P2.
 
-**Run** from a checkout of this repository:
-
-```bash
-python3 -m switchyard serve --config ~/switchyard.toml
-```
-
-- The configuration format, with an example, is in design section 6.1. The Plane adapter (`adapters/plane.py`) reads `PLANE_API_KEY`, `PLANE_BASE_URL` and `PLANE_WORKSPACE_SLUG` from its environment.
-- `serve` binds `127.0.0.1` only and prints `open: http://127.0.0.1:<port>/#<token>`. Every API call needs that token, and it changes on every start.
-- From another machine: `ssh -L 8790:127.0.0.1:8790 <host>`, then open the printed URL.
-
-**MCP client.** Until P1.7 the server's URL and token come from the environment, so re-add it after each restart:
+**Install and run** on Linux or WSL (Python 3.11 or later, `git`, `gh` signed in, `claude` signed in):
 
 ```bash
-claude mcp add switchyard -e SWITCHYARD_URL=http://127.0.0.1:8790 -e SWITCHYARD_TOKEN=<token> \
-  -e PYTHONPATH=<this checkout> -- python3 -m switchyard mcp
+pipx install "git+https://github.com/andkii/eng-laws@main"   # or: uv tool install; no third-party dependencies
+switchyard init       # asks for the port and each project; writes ~/.config/switchyard/switchyard.toml
+switchyard doctor     # one line per check, with the fix for each failure
+switchyard serve      # prints the URL to open once
+claude mcp add switchyard -- switchyard mcp                   # optional: the read tools in your own Claude Code
 ```
+
+- **Tracker.** `init` sets up the Plane adapter that ships in the package (`switchyard/adapters/plane.py`). It reads `PLANE_API_KEY`, `PLANE_BASE_URL` and `PLANE_WORKSPACE_SLUG` from the environment of `serve`. The configuration format, with an example, is in design section 6.1.
+- **Token.** `serve` binds `127.0.0.1` only and prints `open: http://127.0.0.1:<port>/#<token>`. Open it once per browser. The page then remembers the token, so `http://127.0.0.1:<port>/` works, including after a restart. The token is kept in `~/.local/state/switchyard/endpoint` (mode 0600), which is also how `switchyard mcp` finds the server. To rotate the token, stop `serve`, delete that file, start `serve` again, and open the new URL.
+- **From another machine:** run `ssh -L 8790:127.0.0.1:8790 <host>`, then open the URL.
+- **As a service** (systemd as PID 1; on WSL, `[boot] systemd=true` in `/etc/wsl.conf`): `switchyard service install` writes `~/.config/systemd/user/switchyard.service` and prints the `systemctl --user` commands to run. Put the tracker variables in `~/.config/switchyard/env` as `KEY=value` lines, with mode 0600. The service's output, including the URL, is in `journalctl --user -u switchyard`.
+- **From a checkout** without installing: `python3 -m switchyard <command>`.
 
 Tests: `python3 -m unittest discover -s tests`.
 
