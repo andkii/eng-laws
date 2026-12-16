@@ -44,6 +44,11 @@ BLOCK = [
     ("feat", "gh extension exec foo"),
     ("feat", "gh ext install x/y"),
     ("feat", "gh auth token"),
+    ("feat", "gh auth status --show-token"),
+    ("feat", "gh auth status -t"),
+    ("feat", "gh auth git-credential get"),
+    ("feat", "git config edit"),
+    ("feat", "git config remove-section eng-laws"),
     # an option the guard does not know that takes a value
     ("feat", "gh --newopt x pr merge 12"),
     ("feat", "gh --newopt x api user"),

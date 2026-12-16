@@ -782,7 +782,7 @@ GH_VALUE_OPTS = {"-R", "--repo", "--hostname"}
 
 
 CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"}
-CONFIG_SECTION_FLAGS = {"--remove-section", "--rename-section", "--edit", "-e"}
+CONFIG_SECTION_FLAGS = {"--remove-section", "--rename-section", "--edit", "-e", "edit", "remove-section", "rename-section"}  # git 2.46+ spells them as subcommands too
 
 
 def changes_protected_list(rest):
@@ -819,10 +819,12 @@ def check_gh(args):
     if words[:1] == ["api"] or (len(words) > 1 and words[1] == "api" and words[0] not in GH_GROUPS):
         raise Block(rules.GH_API, "gh api is banned: it can merge or change anything the token can. Use a named gh command, "
                     "or ask the owner.")
-    if words[:1] in (["alias"], ["extension"], ["ext"]) or words[:2] == ["auth", "token"] or (
+    shows_token = words[:2] == ["auth", "status"] and any(a in ("-t", "--show-token") or (a.startswith("-") and not a.startswith("--") and "t" in a)
+                                                       for a in args)
+    if words[:1] in (["alias"], ["extension"], ["ext"]) or words[:2] in (["auth", "token"], ["auth", "git-credential"]) or shows_token or (
             len(words) > 1 and words[1] in ("alias", "extension", "ext") and words[0] not in GH_GROUPS):
-        raise Block(rules.GH_INDIRECT, "gh alias, extension and auth token are banned: they reach `gh api` or a merge around "
-                    "the other gh rules.")
+        raise Block(rules.GH_INDIRECT, "gh alias, extension, auth token, auth git-credential and auth status --show-token are banned: they reach "
+                    "`gh api` or a merge around the other gh rules.")
     if any(a == "pr" and b == "merge" for a, b in zip(words, words[1:])):
         raise Block(rules.GH_PR_MERGE, "gh pr merge is banned. Agents never merge; the owner reviews and merges.")
 
