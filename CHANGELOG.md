@@ -4,7 +4,7 @@
 
 - Guard: blocks `gh pr merge` (rule `gh-pr-merge`) and `gh api` (rule `gh-api`) at command position, through wrappers, `bash -c`, `find -exec`, a path prefix and `-R/--repo/--hostname` placed anywhere. Agents never merge (Delegation); `gh api` reaches the same through the REST API. The protected branch names are `main`, `master` and every value of the repository's git config key `eng-laws.protectedBranch` (set in your own terminal with `git config --add eng-laws.protectedBranch <name>`); `git config` on that key is blocked (rule `config-protected`) like `core.hooksPath`. Needed by Switchyard's runner (its design, P2c-2).
 
-Law text only; no hook or agent behavior change.
+The other entries below are law text only, with no hook or agent behavior change.
 
 - Delegation law: replace "No unattended loops" with "Autonomy ends at the PR". Unattended and parallel agents (including automatic review loops) are allowed; a writing agent works under "Same enforcement, or less access", in its own worktree and branch, and its only code output is a PR. Unattended output still passes cold review before In Review. The human gate is approval of the PR and of Done, not presence. Unattended loops need a hard cap and a log.
 
