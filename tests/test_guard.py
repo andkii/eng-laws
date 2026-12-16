@@ -31,6 +31,22 @@ def make_repo(root, name, branch):
 
 # (cwd key, command). {MAIN} and {FEAT} expand to the temp repos' paths.
 BLOCK = [
+    # whole-file git config forms and every spelling that names the section also change the protected list
+    ("feat", "git config --remove-section eng-laws"),
+    ("feat", "git config --rename-section eng-laws x"),
+    ("feat", "git config --edit"),
+    ("feat", "git config -e"),
+    ("feat", "git config --replace-all eng-laws.protectedBranch x"),
+    ("feat", "git config --unset eng-laws.protectedBranch release"),
+    # gh indirection: an alias, an extension or the token reach gh api or a merge around the two rules
+    ("feat", "gh alias set m 'pr merge'"),
+    ("feat", "gh alias set --shell m 'gh api -X PUT repos/o/r/pulls/12/merge'"),
+    ("feat", "gh extension exec foo"),
+    ("feat", "gh ext install x/y"),
+    ("feat", "gh auth token"),
+    # an option the guard does not know that takes a value
+    ("feat", "gh --newopt x pr merge 12"),
+    ("feat", "gh --newopt x api user"),
     # gh: an agent never merges (gh pr merge) and gh api reaches the same through the REST API
     ("feat", "gh pr merge 12 --squash"),
     ("feat", "gh pr merge"),
@@ -246,6 +262,14 @@ BLOCK = [
 ]
 
 ALLOW = [
+    # reading the protected list is not changing it
+    ("feat", "git config --get-all eng-laws.protectedBranch"),
+    ("feat", "git config --get eng-laws.protectedBranch"),
+    ("feat", "git config --list"),
+    ("feat", "gh auth status"),
+    ("feat", "gh repo view api"),
+    ("feat", "gh pr view api"),
+    ("feat", "gh pr create --title 'merge api'"),
     # gh other than merge and api
     ("feat", "gh pr view 12"),
     ("feat", "gh pr list --state open"),
@@ -415,6 +439,17 @@ class GuardTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 r = self.run_guard(self.repos["feat"], "", raw=raw)
                 self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_an_unreadable_protected_list_fails_closed(self):
+        broken = make_repo(self.root, "broken", "feat")
+        with open(os.path.join(broken, ".git", "config"), "a") as f:
+            f.write("[eng-laws\n")                   # malformed: git config exits 128
+        for cmd in ("git push origin HEAD:feat/x", "git commit -m x"):
+            with self.subTest(cmd=cmd):
+                r = self.run_guard(broken, cmd)
+                self.assertEqual(r.returncode, 2, r.stderr)       # a commit is already unresolvable: git cannot read the branch either
+                if cmd.startswith("git push"):
+                    self.assertIn("cannot read", r.stderr)
 
     def test_non_bash_payload_allowed(self):
         r = self.run_guard(self.repos["feat"], "", raw=json.dumps({"cwd": self.repos["feat"], "tool_input": {}}))
