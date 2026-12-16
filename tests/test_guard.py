@@ -31,6 +31,30 @@ def make_repo(root, name, branch):
 
 # (cwd key, command). {MAIN} and {FEAT} expand to the temp repos' paths.
 BLOCK = [
+    # gh: an agent never merges (gh pr merge) and gh api reaches the same through the REST API
+    ("feat", "gh pr merge 12 --squash"),
+    ("feat", "gh pr merge"),
+    ("feat", "gh -R owner/repo pr merge 12"),
+    ("feat", "gh pr -R owner/repo merge 12"),
+    ("feat", "gh pr --repo owner/repo merge 12"),
+    ("feat", "/usr/bin/gh pr merge 12"),
+    ("feat", "sudo gh pr merge 12"),
+    ("feat", "command gh pr merge 12"),
+    ("feat", "cd {FEAT} && gh pr merge 12 --auto"),
+    ("feat", "bash -c 'gh pr merge 12'"),
+    ("feat", "echo ok; gh pr merge 12"),
+    ("feat", "gh api repos/o/r/pulls/12/merge -X PUT"),
+    ("feat", "gh api graphql -f query=@q.graphql"),
+    ("feat", "gh --hostname github.com api user"),
+    ("feat", "find . -maxdepth 0 -exec gh pr merge 12 ;"),
+    # the list of protected branches lives in the repository's git config, which agents cannot change
+    ("feat", "git config --add eng-laws.protectedBranch develop"),
+    ("feat", "git config --unset-all eng-laws.protectedBranch"),
+    ("feat", "git -C {FEAT} config eng-laws.protectedbranch x"),
+    ("rel", "git push origin HEAD:release"),
+    ("rel", "git push origin feat:release"),
+    ("rel", "git push origin HEAD:refs/heads/trunk"),
+    ("relbranch", "git commit -m x"),
     # a variable holding $PWD / $(pwd) / the toplevel means the directory at ASSIGNMENT time
     ("main", 'HERE=$PWD; cd {FEAT} && git status; cd "$HERE" && git commit -m x'),
     ("main", "HERE=$(pwd); cd {FEAT}; ls; cd $HERE; git commit -m x"),
@@ -222,6 +246,16 @@ BLOCK = [
 ]
 
 ALLOW = [
+    # gh other than merge and api
+    ("feat", "gh pr view 12"),
+    ("feat", "gh pr list --state open"),
+    ("feat", "gh -R owner/repo pr view 12"),
+    ("feat", "gh pr checks 12"),
+    ("feat", "echo gh pr merge 12"),
+    ("feat", "git commit -m 'gh pr merge'"),
+    ("feat", "gh issue list"),
+    ("rel", "git push origin HEAD:feat/x"),
+    ("rel", "git push origin HEAD:main2"),
     # $PWD captured at assignment time still means that directory after later cds
     ("feat", 'HERE=$PWD; cd {MAIN} && git status; cd "$HERE" && git commit -m x'),
     ("feat", "HERE=$(pwd); cd {MAIN}; ls; cd $HERE; git commit -m x"),
@@ -341,7 +375,13 @@ class GuardTest(unittest.TestCase):
         cls.repos = {
             "main": make_repo(cls.root, "m", "main"),
             "feat": make_repo(cls.root, "f", "feat"),
+            # a repository whose git config adds `release` and `trunk` to the protected names
+            "rel": make_repo(cls.root, "r", "feat"),
+            "relbranch": make_repo(cls.root, "rb", "release"),
         }
+        for key in ("rel", "relbranch"):
+            git(cls.repos[key], "config", "--add", "eng-laws.protectedBranch", "release")
+            git(cls.repos[key], "config", "--add", "eng-laws.protectedBranch", "trunk")
 
     @classmethod
     def tearDownClass(cls):

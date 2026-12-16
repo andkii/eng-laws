@@ -29,7 +29,8 @@ import sys
 import blocklog
 import rules
 
-PROTECTED = {"main", "master"}
+PROTECTED = {"main", "master"}   # always protected; a repository adds names with `git config --add eng-laws.protectedBranch <name>`
+PROTECTED_KEY = "eng-laws.protectedbranch"
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "ash", "fish"}
 # Shell keywords that precede a command: `if x; then CMD`, `{ CMD; }`, `! CMD`.
 KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}", "fi", "done", "esac", "coproc"}
@@ -458,6 +459,20 @@ def branch_of(directory, git_args):
     return "" if r.returncode == 1 else None
 
 
+def protected_names(directory, git_args):
+    """main and master, plus every `eng-laws.protectedBranch` value in the repository's git config (the owner sets it in their
+    own terminal: agents cannot run `git config`, and this guard refuses it for the key). Fails to the fixed names."""
+    directory = existing_ancestor(directory) if directory else None
+    if directory is None:
+        return set(PROTECTED)
+    try:
+        r = subprocess.run(["git", *git_args, "config", "--get-all", PROTECTED_KEY], cwd=directory,
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return set(PROTECTED)
+    return set(PROTECTED) | {line.strip() for line in r.stdout.splitlines() if line.strip()}
+
+
 def branch_exists(directory, git_args, name, remote=None):
     ref = f"refs/remotes/{remote}/{name}" if remote else f"refs/heads/{name}"
     try:
@@ -564,11 +579,12 @@ def check_push(rest, state, directory, git_args):
         destinations.append(dst)
     if not refspecs and "--tags" not in flags:
         destinations.append(effective_branch(state, directory, git_args))
+    protected = protected_names(directory, git_args)
     for dst in destinations:
         if dst is None:
             raise Block(rules.PUSH_UNKNOWN_BRANCH, "cannot determine the branch being pushed (unresolved directory or expansion). "
                         "Use a literal branch name and an absolute path.")
-        if dst in PROTECTED:
+        if dst in protected:
             raise Block(rules.PUSH_PROTECTED, f"pushing to '{dst}' is banned. The default branch only changes through merged PRs.")
 
 
@@ -687,6 +703,8 @@ def check_subcommand(sub, rest, state, directory, git_args):
         raise Block(rules.GIT_REVERT, "git revert is banned. Use git reset to undo commits.")
     if sub == "config" and "core.hookspath" in " ".join(rest).lower():
         raise Block(rules.HOOKS_PATH, "changing core.hooksPath disables hooks; that is banned like --no-verify.")
+    if sub == "config" and PROTECTED_KEY in " ".join(rest).lower():
+        raise Block(rules.CONFIG_PROTECTED, "the eng-laws.protectedBranch list is the owner's to change, in their own terminal.")
     if sub in NO_VERIFY_COMMANDS:
         check_no_verify(sub, rest)
     if sub == "commit" and not {"--dry-run", "-h", "--help"} & set(rest):
@@ -694,7 +712,7 @@ def check_subcommand(sub, rest, state, directory, git_args):
         if branch is None:
             raise Block(rules.COMMIT_UNKNOWN_BRANCH, "cannot determine the branch for this commit (unresolved directory). "
                         "Use an absolute path in cd/-C.")
-        if branch in PROTECTED:
+        if branch in protected_names(directory, git_args):
             raise Block(rules.COMMIT_PROTECTED, f"on protected branch '{branch}'. Every code change goes in a worktree on its own branch: "
                         "git worktree add .claude/worktrees/<slug> -b <branch> origin/<default-branch>")
     elif sub == "push" and not {"-h", "--help"} & set(rest):
@@ -752,6 +770,27 @@ def record_assignments(words, state):
             state.vars[m.group(1)] = value
 
 
+GH_VALUE_OPTS = {"-R", "--repo", "--hostname"}
+
+
+def check_gh(args):
+    """`gh pr merge` and `gh api`: an agent never merges, and `gh api` can do the same through the REST API or GraphQL."""
+    words, i = [], 0
+    while i < len(args) and len(words) < 2:
+        tok = args[i]
+        if tok in GH_VALUE_OPTS:
+            i += 2
+            continue
+        if not tok.startswith("-"):
+            words.append(tok)
+        i += 1
+    if words[:1] == ["api"]:
+        raise Block(rules.GH_API, "gh api is banned: it can merge or change anything the token can. Use a named gh command, "
+                    "or ask the owner.")
+    if words[:2] == ["pr", "merge"]:
+        raise Block(rules.GH_PR_MERGE, "gh pr merge is banned. Agents never merge; the owner reviews and merges.")
+
+
 def run_command(words, state, depth):
     leading = []
     for w in words:
@@ -792,6 +831,8 @@ def run_command(words, state, depth):
         state.previous = before
     elif head == "popd":
         state.directory = state.dirstack.pop() if state.dirstack else None
+    elif head == "gh":
+        check_gh(words[1:])
     elif head == "git":
         try:
             check_git(words[1:], state)
