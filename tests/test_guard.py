@@ -31,6 +31,51 @@ def make_repo(root, name, branch):
 
 # (cwd key, command). {MAIN} and {FEAT} expand to the temp repos' paths.
 BLOCK = [
+    # whole-file git config forms and every spelling that names the section also change the protected list
+    ("feat", "git config --remove-section eng-laws"),
+    ("feat", "git config --rename-section eng-laws x"),
+    ("feat", "git config --edit"),
+    ("feat", "git config -e"),
+    ("feat", "git config --replace-all eng-laws.protectedBranch x"),
+    ("feat", "git config --unset eng-laws.protectedBranch release"),
+    # gh indirection: an alias, an extension or the token reach gh api or a merge around the two rules
+    ("feat", "gh alias set m 'pr merge'"),
+    ("feat", "gh alias set --shell m 'gh api -X PUT repos/o/r/pulls/12/merge'"),
+    ("feat", "gh extension exec foo"),
+    ("feat", "gh ext install x/y"),
+    ("feat", "gh auth token"),
+    ("feat", "gh auth status --show-token"),
+    ("feat", "gh auth status -t"),
+    ("feat", "gh auth git-credential get"),
+    ("feat", "git config edit"),
+    ("feat", "git config remove-section eng-laws"),
+    # an option the guard does not know that takes a value
+    ("feat", "gh --newopt x pr merge 12"),
+    ("feat", "gh --newopt x api user"),
+    # gh: an agent never merges (gh pr merge) and gh api reaches the same through the REST API
+    ("feat", "gh pr merge 12 --squash"),
+    ("feat", "gh pr merge"),
+    ("feat", "gh -R owner/repo pr merge 12"),
+    ("feat", "gh pr -R owner/repo merge 12"),
+    ("feat", "gh pr --repo owner/repo merge 12"),
+    ("feat", "/usr/bin/gh pr merge 12"),
+    ("feat", "sudo gh pr merge 12"),
+    ("feat", "command gh pr merge 12"),
+    ("feat", "cd {FEAT} && gh pr merge 12 --auto"),
+    ("feat", "bash -c 'gh pr merge 12'"),
+    ("feat", "echo ok; gh pr merge 12"),
+    ("feat", "gh api repos/o/r/pulls/12/merge -X PUT"),
+    ("feat", "gh api graphql -f query=@q.graphql"),
+    ("feat", "gh --hostname github.com api user"),
+    ("feat", "find . -maxdepth 0 -exec gh pr merge 12 ;"),
+    # the list of protected branches lives in the repository's git config, which agents cannot change
+    ("feat", "git config --add eng-laws.protectedBranch develop"),
+    ("feat", "git config --unset-all eng-laws.protectedBranch"),
+    ("feat", "git -C {FEAT} config eng-laws.protectedbranch x"),
+    ("rel", "git push origin HEAD:release"),
+    ("rel", "git push origin feat:release"),
+    ("rel", "git push origin HEAD:refs/heads/trunk"),
+    ("relbranch", "git commit -m x"),
     # a variable holding $PWD / $(pwd) / the toplevel means the directory at ASSIGNMENT time
     ("main", 'HERE=$PWD; cd {FEAT} && git status; cd "$HERE" && git commit -m x'),
     ("main", "HERE=$(pwd); cd {FEAT}; ls; cd $HERE; git commit -m x"),
@@ -222,6 +267,24 @@ BLOCK = [
 ]
 
 ALLOW = [
+    # reading the protected list is not changing it
+    ("feat", "git config --get-all eng-laws.protectedBranch"),
+    ("feat", "git config --get eng-laws.protectedBranch"),
+    ("feat", "git config --list"),
+    ("feat", "gh auth status"),
+    ("feat", "gh repo view api"),
+    ("feat", "gh pr view api"),
+    ("feat", "gh pr create --title 'merge api'"),
+    # gh other than merge and api
+    ("feat", "gh pr view 12"),
+    ("feat", "gh pr list --state open"),
+    ("feat", "gh -R owner/repo pr view 12"),
+    ("feat", "gh pr checks 12"),
+    ("feat", "echo gh pr merge 12"),
+    ("feat", "git commit -m 'gh pr merge'"),
+    ("feat", "gh issue list"),
+    ("rel", "git push origin HEAD:feat/x"),
+    ("rel", "git push origin HEAD:main2"),
     # $PWD captured at assignment time still means that directory after later cds
     ("feat", 'HERE=$PWD; cd {MAIN} && git status; cd "$HERE" && git commit -m x'),
     ("feat", "HERE=$(pwd); cd {MAIN}; ls; cd $HERE; git commit -m x"),
@@ -341,7 +404,13 @@ class GuardTest(unittest.TestCase):
         cls.repos = {
             "main": make_repo(cls.root, "m", "main"),
             "feat": make_repo(cls.root, "f", "feat"),
+            # a repository whose git config adds `release` and `trunk` to the protected names
+            "rel": make_repo(cls.root, "r", "feat"),
+            "relbranch": make_repo(cls.root, "rb", "release"),
         }
+        for key in ("rel", "relbranch"):
+            git(cls.repos[key], "config", "--add", "eng-laws.protectedBranch", "release")
+            git(cls.repos[key], "config", "--add", "eng-laws.protectedBranch", "trunk")
 
     @classmethod
     def tearDownClass(cls):
@@ -375,6 +444,17 @@ class GuardTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 r = self.run_guard(self.repos["feat"], "", raw=raw)
                 self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_an_unreadable_protected_list_fails_closed(self):
+        broken = make_repo(self.root, "broken", "feat")
+        with open(os.path.join(broken, ".git", "config"), "a") as f:
+            f.write("[eng-laws\n")                   # malformed: git config exits 128
+        for cmd in ("git push origin HEAD:feat/x", "git commit -m x"):
+            with self.subTest(cmd=cmd):
+                r = self.run_guard(broken, cmd)
+                self.assertEqual(r.returncode, 2, r.stderr)       # a commit is already unresolvable: git cannot read the branch either
+                if cmd.startswith("git push"):
+                    self.assertIn("cannot read", r.stderr)
 
     def test_non_bash_payload_allowed(self):
         r = self.run_guard(self.repos["feat"], "", raw=json.dumps({"cwd": self.repos["feat"], "tool_input": {}}))
